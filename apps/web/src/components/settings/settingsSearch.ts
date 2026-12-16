@@ -428,6 +428,12 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "clean-sidebar",
+    title: msg("Clean sidebar"),
+    to: "/settings/appearance",
+    searchTerms: [msg("compact session rows status branch provider layout")],
+  },
+  {
     id: "sidebar-row-layout",
     title: msg("Sidebar thread rows"),
     to: "/settings/appearance",
@@ -563,6 +569,13 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Boring sidebar (group by project)"),
     to: "/settings/labs",
     searchTerms: [msg("beta folders project tree classic sidebar")],
+  },
+  {
+    id: "thread-organization",
+    title: msg("Automatic thread grouping"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [msg("organization rules keywords phrases groups first message")],
   },
   {
     id: "thread-groups",

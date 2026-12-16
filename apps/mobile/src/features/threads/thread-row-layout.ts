@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
+  CLEAN_SIDEBAR_ROW_LAYOUT,
   MOBILE_DEFAULT_STORED_LAYOUT,
   resolveSidebarRowLayout,
   withoutSidebarRowItem,
@@ -16,16 +17,20 @@ const EMPTY_LAYOUT = {};
 export function useThreadRowLayout() {
   const stored = useAtomValue(mobilePreferencesAtom, (preferences) =>
     AsyncResult.isSuccess(preferences)
-      ? (preferences.value.threadRowLayout ?? EMPTY_LAYOUT)
+      ? preferences.value.cleanSidebarEnabled
+        ? null
+        : (preferences.value.threadRowLayout ?? EMPTY_LAYOUT)
       : EMPTY_LAYOUT,
   );
   // The thread list does not track terminals, so the item never takes a line here.
   return useMemo(
     () =>
-      withoutSidebarRowItem(
-        resolveSidebarRowLayout(stored, MOBILE_DEFAULT_STORED_LAYOUT),
-        "terminals",
-      ),
+      stored === null
+        ? CLEAN_SIDEBAR_ROW_LAYOUT
+        : withoutSidebarRowItem(
+            resolveSidebarRowLayout(stored, MOBILE_DEFAULT_STORED_LAYOUT),
+            "terminals",
+          ),
     [stored],
   );
 }

@@ -3,7 +3,11 @@ import {
   ProviderSetupError,
   type OrchestrationV2ProviderCapabilities,
   type ServerProvider,
+  type OrchestrationV2Run,
+  type RuntimeMode,
 } from "@t3tools/contracts";
+import { verifyAutoLaunch } from "@t3tools/shared/autoLaunch";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -49,6 +53,9 @@ export interface ProviderAdapterRegistryV2Shape {
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<ProviderAdapter.ProviderAdapter["Service"], ProviderAdapterRegistryV2Error>;
   readonly list: () => Effect.Effect<ReadonlyArray<ProviderInstanceId>>;
+  readonly getSnapshot?: (
+    instanceId: ProviderInstanceId,
+  ) => Effect.Effect<ServerProvider | undefined>;
   readonly getMetadata?: (instanceId: ProviderInstanceId) => Effect.Effect<
     {
       readonly driver: ProviderAdapter.ProviderAdapter["Service"]["driver"];
@@ -59,6 +66,44 @@ export interface ProviderAdapterRegistryV2Shape {
     ProviderAdapterRegistryV2Error
   >;
 }
+
+// Read the live instance, not the last catalog broadcast to clients. Re-evaluate this
+// effect at release, open and prompt delivery, including after a process restart.
+export const approvedAutoProvider = Effect.fn("ProviderAdapterRegistry.approvedAutoProvider")(
+  function* (
+    registry: ProviderAdapterRegistryV2Shape,
+    run: OrchestrationV2Run,
+    runtimeMode: RuntimeMode,
+  ) {
+    if (
+      !run.autoGuard ||
+      !registry.getSnapshot ||
+      run.providerInstanceId !== run.modelSelection.instanceId
+    )
+      return undefined;
+    const snapshot = yield* registry.getSnapshot(run.providerInstanceId);
+    return snapshot &&
+      verifyAutoLaunch(
+        [snapshot],
+        run.modelSelection,
+        run.autoGuard,
+        runtimeMode,
+        yield* Clock.currentTimeMillis,
+      )
+      ? {
+          driver: snapshot.driver,
+          instanceId: snapshot.instanceId,
+          auth: {
+            status: snapshot.auth.status,
+            type: snapshot.auth.type,
+            email: snapshot.auth.email,
+            workspaceId: snapshot.auth.workspaceId,
+          },
+          model: run.modelSelection.model,
+        }
+      : undefined;
+  },
+);
 
 export class ProviderAdapterRegistryV2 extends Context.Service<
   ProviderAdapterRegistryV2,
@@ -75,6 +120,10 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const manifest = yield* ModelManifest.ModelManifest;
     return ProviderAdapterRegistryV2.of({
+      getSnapshot: Effect.fn("ProviderAdapterRegistryV2.getSnapshot")(function* (id) {
+        const instance = yield* instances.getInstance(id);
+        return instance?.enabled ? yield* instance.snapshot.getSnapshot : undefined;
+      }),
       get: Effect.fn("ProviderAdapterRegistryV2.get")(function (instanceId) {
         return instances.getInstance(instanceId).pipe(
           Effect.flatMap((instance) => {

@@ -38,6 +38,12 @@ export type ThreadUnseenCompletionInput = Pick<EnvironmentThreadShell, "latestRu
 
 export type ThreadListRowStatusInput = ThreadListStatusInput & ThreadUnseenCompletionInput;
 
+export type ThreadRowSignal = ThreadListStatus | "blocked" | "done";
+
+export type ThreadRowSignalInput = ThreadListRowStatusInput & {
+  readonly goal?: Pick<NonNullable<EnvironmentThreadShell["goal"]>, "status"> | null | undefined;
+};
+
 export function hasUnseenCompletion(thread: ThreadUnseenCompletionInput): boolean {
   const completedAt = thread.latestRun?.completedAt;
   if (!completedAt) return false;
@@ -117,9 +123,83 @@ export function resolveThreadListRowStatus(thread: ThreadListRowStatusInput): Th
   return hasUnseenRunFailure(thread) ? status : "ready";
 }
 
+/** Reading a result clears its unread emphasis, but leaves its outcome visible. */
+export function resolveThreadRowSignal(thread: ThreadRowSignalInput): ThreadRowSignal {
+  const status = resolveThreadListStatus(thread);
+  if (status !== "ready") return status;
+  const goal = thread.goal?.status;
+  if (goal === "blocked") return "blocked";
+  if (goal === "usage_limited" || goal === "budget_limited") return "limited";
+  if (thread.latestRun?.status === "failed") return "failed";
+  if (
+    thread.latestRun?.status === "completed" &&
+    thread.latestRun.completedAt != null &&
+    !thread.source?.latestRunQuiet &&
+    goal !== "active" &&
+    goal !== "paused"
+  ) {
+    return "done";
+  }
+  return "ready";
+}
+
+/** Keep a read failure visible, without obscuring a later snooze reminder. */
+export function resolveThreadRowActivity(thread: ThreadRowSignalInput, woke: boolean) {
+  const status = resolveThreadRowSignal(thread);
+  const isUnread =
+    status === "failed"
+      ? thread.latestRun?.status !== "failed" || hasUnseenRunFailure(thread)
+      : status === "done" && hasUnseenCompletion(thread);
+  const showsWoke =
+    woke && (status === "ready" || status === "done" || (status === "failed" && !isUnread));
+  return { status, isUnread, showsWoke };
+}
+
+const SIGNAL_RANK: Record<ThreadRowSignal, number> = {
+  approval: 0,
+  input: 1,
+  action: 2,
+  request: 3,
+  blocked: 4,
+  limited: 5,
+  failed: 6,
+  preparing: 7,
+  working: 7,
+  waiting: 8,
+  offline: 9,
+  reconnecting: 10,
+  connecting: 11,
+  done: 12,
+  ready: Infinity,
+};
+
+export function threadSignalRank(signal: ThreadRowSignal) {
+  return SIGNAL_RANK[signal];
+}
+
+// Decorative swatches only. The name stays in the theme's readable foreground color.
+const BRANCH_COLORS = [
+  "#4385cf",
+  "#9671d5",
+  "#168d88",
+  "#c5658e",
+  "#779333",
+  "#ce793b",
+  "#587edb",
+  "#2496af",
+];
+
+export function threadBranchColor(branch: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < branch.length; i++) {
+    hash = Math.imul(hash ^ branch.charCodeAt(i), 16777619);
+  }
+  return BRANCH_COLORS[(hash >>> 0) % BRANCH_COLORS.length]!;
+}
+
 /** Whether a row steps back visually: it is busy, or it is read and has nothing new. */
 export function shouldRecedeThreadListRow(input: {
-  readonly status: ThreadListStatus;
+  readonly status: ThreadRowSignal;
   readonly isUnread: boolean;
   readonly isWoke: boolean;
   readonly isActive: boolean;
@@ -137,7 +217,7 @@ export function shouldRecedeThreadListRow(input: {
   if (input.status === "preparing" || input.status === "working" || input.status === "waiting") {
     return true;
   }
-  if (input.status === "ready" || input.status === "approval") {
+  if (input.status === "ready" || input.status === "done" || input.status === "failed") {
     return !input.isUnread && !input.isWoke;
   }
   return false;

@@ -18,8 +18,9 @@ import { MenuOverlay, type MenuItem } from "../../ui/MenuButton.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ProjectFavicon } from "../../ui/ProjectFavicon.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
-import { useTheme, type Theme } from "../../ui/theme.ts";
+import { useTheme } from "../../ui/theme.ts";
 import { renameThreadGroup, ungroupThreadGroup } from "./threadGroupActions.ts";
+import { folderStatus } from "./ThreadListRow.tsx";
 
 const SHELF_LABELS = {
   working: msg({ context: "thread list section" })`Working`,
@@ -73,18 +74,21 @@ export function ShelfHeader(props: {
   );
 }
 
-const FOLDER_DOT_COLOR: Record<ProjectFolderDot, (theme: Theme) => string> = {
-  attention: (theme) => theme.warningForeground,
-  failed: (theme) => theme.danger,
-  unread: (theme) => theme.online,
-  working: (theme) => theme.working,
-};
+function FolderStatus({ dot }: { readonly dot: ProjectFolderDot }) {
+  const m = useMessages();
+  const theme = useTheme();
+  const entry = folderStatus(dot);
+  return (
+    <Text fontSize={12} color={entry.color(theme)}>
+      {m(entry.label)}
+    </Text>
+  );
+}
 
 const GROUP_MENU_ACTION_IDS = { rename: "group:rename", ungroup: "group:ungroup" } as const;
 const GROUP_HEADER_MIN_HEIGHT = Platform.OS === "android" ? 48 : 44;
 const GROUP_CHEVRON_LAYOUT = { width: 20, alignItems: "flex-start" as const };
 const GROUP_TITLE_LAYOUT = { flex: 1 } as const;
-const GROUP_DOT_LAYOUT = { width: 6, height: 6 } as const;
 const GROUP_WAKE_LAYOUT = { flexDirection: "row" as const, alignItems: "center" as const, gap: 4 };
 const GROUP_PR_LAYOUT = { flexDirection: "row" as const, alignItems: "center" as const, gap: 2 };
 const GROUP_COUNT_LAYOUT = { minWidth: 12 } as const;
@@ -180,12 +184,7 @@ export function ThreadGroupHeader(props: {
           >
             {heading.group.name}
           </Text>
-          {heading.dot !== null ? (
-            <View
-              layout={GROUP_DOT_LAYOUT}
-              style={{ background: FOLDER_DOT_COLOR[heading.dot](theme), cornerRadius: 3 }}
-            />
-          ) : null}
+          {heading.dot !== null ? <FolderStatus dot={heading.dot} /> : null}
           {props.sharedWakeLabelText !== undefined ? (
             <View layout={GROUP_WAKE_LAYOUT}>
               <Icon name="clock" size={11} color={theme.working} />
@@ -280,12 +279,7 @@ export function ProjectFolderHeader(props: {
         >
           {props.scope.title}
         </Text>
-        {props.dot !== null ? (
-          <View
-            layout={{ width: 6, height: 6 }}
-            style={{ background: FOLDER_DOT_COLOR[props.dot](theme), cornerRadius: 3 }}
-          />
-        ) : null}
+        {props.dot !== null ? <FolderStatus dot={props.dot} /> : null}
         {props.collapsed && props.hiddenCount > 0 ? (
           <Text fontSize={12} color={mutedColor}>
             {String(props.hiddenCount)}

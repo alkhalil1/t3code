@@ -1,6 +1,7 @@
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   type AgentFeedbackMode,
+  type ServerProvider,
   ChatAttachment,
   CheckpointId,
   MessageId,
@@ -598,6 +599,11 @@ export interface ProviderAdapterEnsureThreadInput {
 }
 
 export interface ProviderAdapterTurnInput {
+  /** Re-read the approved, still eligible provider immediately before offering the first prompt. */
+  readonly approvedAutoProvider?: Effect.Effect<
+    | (Pick<ServerProvider, "driver" | "instanceId" | "auth"> & { readonly model: string })
+    | undefined
+  >;
   readonly agentFeedback?: AgentFeedbackMode;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
@@ -808,6 +814,7 @@ export type ProviderAdapterSubagentOutcome = {
 };
 
 export interface ProviderAdapterSessionRuntime {
+  readonly checksAutoLaunch?: true;
   readonly instanceId: ProviderInstanceId;
   readonly driver: ProviderDriverKind;
   readonly providerSessionId: ProviderSessionId;

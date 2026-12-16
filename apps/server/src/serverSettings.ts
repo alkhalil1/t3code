@@ -337,6 +337,40 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+interface ThreadRuleWrite {
+  readonly expected: ServerSettings["threadOrganizationRules"] | undefined;
+  readonly destinations: Effect.Effect<ReadonlySet<string> | undefined>;
+}
+
+const validateThreadRules = Effect.fn("ServerSettings.validateThreadRules")(function* (
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  write: ThreadRuleWrite | undefined,
+  settingsPath: string,
+) {
+  if (!patch.threadOrganizationRules) return;
+  const conflict = new ServerSettingsError({ settingsPath, operation: "write-thread-rules" });
+  if (
+    !write ||
+    (!(patch.threadGroupsEnabled ?? current.threadGroupsEnabled) &&
+      patch.threadOrganizationRules.length > 0) ||
+    !Equal.equals(current.threadOrganizationRules, write.expected)
+  )
+    return yield* conflict;
+
+  // Unchanged orphan rules must still be removable, even if several groups disappeared.
+  const remaining = [...current.threadOrganizationRules];
+  const changes = patch.threadOrganizationRules.filter((rule) => {
+    const index = remaining.findIndex((saved) => Equal.equals(saved, rule));
+    if (index === -1) return true;
+    remaining.splice(index, 1);
+    return false;
+  });
+  if (!changes.length) return;
+  const destinations = yield* write.destinations;
+  if (changes.some((rule) => !destinations?.has(rule.groupId))) return yield* conflict;
+});
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -351,11 +385,13 @@ export class ServerSettingsService extends Context.Service<
 
     readonly updateSettings: (
       patch: ServerSettingsPatch,
+      ruleWrite?: ThreadRuleWrite,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
       patch?: ServerSettingsPatch,
+      ruleWrite?: ThreadRuleWrite,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     /** One MCP server in a project's overrides, set on the latest settings so no other change is lost. */
@@ -420,13 +456,16 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
-    updateSettings: (patch) =>
+    updateSettings: (patch, ruleWrite) =>
       updateTestSettings((currentSettings) =>
-        Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        validateThreadRules(currentSettings, patch, ruleWrite, "test settings").pipe(
+          Effect.as(applyServerSettingsPatch(currentSettings, patch)),
+        ),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (mutation, patch = {}, ruleWrite) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
+          yield* validateThreadRules(currentSettings, patch, ruleWrite, "test settings");
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
@@ -1735,16 +1774,18 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
-    updateSettings: (patch) =>
+    updateSettings: (patch, ruleWrite) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
+          Effect.andThen(validateThreadRules(current, patch, ruleWrite, settingsPath)),
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (mutation, patch = {}, ruleWrite) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+          yield* validateThreadRules(current, patch, ruleWrite, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
           return applyProviderInstanceMutation(patched, mutation);

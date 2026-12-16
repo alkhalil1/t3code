@@ -60,6 +60,7 @@ import {
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import { createThreadRowProviderInstanceResolver } from "@t3tools/client-runtime/state/thread-provider-instance";
 import {
+  CLEAN_SIDEBAR_ROW_LAYOUT,
   MOBILE_DEFAULT_STORED_LAYOUT,
   resolveSidebarRowLayout,
   withoutSidebarRowItem,
@@ -513,7 +514,8 @@ function observeInbox(
 }
 
 const tracksInboxReturns = (preferences: Preferences) =>
-  preferences.workingShelfEnabled && !preferences.boringSidebarEnabled;
+  preferences.workingShelfEnabled &&
+  (preferences.cleanSidebarEnabled || !preferences.boringSidebarEnabled);
 
 /**
  * Covered Chats holds its rows, but a thread's place in the inbox is set when it is seen to stop
@@ -794,7 +796,7 @@ function ChatsContent() {
   const now = useThreadListNow(threads, focused);
   const layoutTime = threadListLayoutTime({ threads, now, searchQuery: query });
   const workingShelfEnabled = preferences.workingShelfEnabled;
-  const boringSidebarEnabled = preferences.boringSidebarEnabled;
+  const boringSidebarEnabled = !preferences.cleanSidebarEnabled && preferences.boringSidebarEnabled;
   const activeReorderDisabled = workingShelfEnabled || boringSidebarEnabled;
   const [showAllFolderKeys, setShowAllFolderKeys] = useState<ReadonlySet<string>>(() => new Set());
   const { projectFolders, folderScopeByKey } = useMemo(() => {
@@ -1161,11 +1163,13 @@ function ChatsContent() {
   );
   const threadRowLayout = useMemo(
     () =>
-      withoutSidebarRowItem(
-        resolveSidebarRowLayout(preferences.threadRowLayout, MOBILE_DEFAULT_STORED_LAYOUT),
-        "terminals",
-      ),
-    [preferences.threadRowLayout],
+      preferences.cleanSidebarEnabled
+        ? CLEAN_SIDEBAR_ROW_LAYOUT
+        : withoutSidebarRowItem(
+            resolveSidebarRowLayout(preferences.threadRowLayout, MOBILE_DEFAULT_STORED_LAYOUT),
+            "terminals",
+          ),
+    [preferences.cleanSidebarEnabled, preferences.threadRowLayout],
   );
   const syncingEnvironmentIds = useAtomValueWhileVisible(staleThreadRowEnvironmentIdsAtom, focused);
   const contextFor = useCallback(

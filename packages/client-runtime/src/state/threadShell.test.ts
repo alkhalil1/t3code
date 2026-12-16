@@ -21,8 +21,14 @@ import { presentThreadShell } from "./models.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
 import { canSnooze, effectiveSnoozed } from "./threadSettled.ts";
 import { isThreadWorking } from "./threadInbox.ts";
-import { filterVisibleThreadListThreads } from "./threadList.ts";
-import { resolveThreadListStatus } from "./threadStatus.ts";
+import { filterVisibleThreadListThreads, resolveProjectFolderDot } from "./threadList.ts";
+import {
+  resolveThreadListStatus,
+  resolveThreadRowActivity,
+  resolveThreadRowSignal,
+  shouldRecedeThreadListRow,
+  threadBranchColor,
+} from "./threadStatus.ts";
 import {
   childThreadInputsTitle,
   createEnvironmentThreadShellAtoms,
@@ -549,6 +555,79 @@ describe("v2 thread shell lists", () => {
     const done = child(null);
     expect(done.runtime).toBeNull();
     expect(resolveThreadListStatus(done)).toBe("ready");
+  });
+
+  it("keeps branch colors stable across devices and independent of row order", () => {
+    const branches = ["main", "fix/login", "feat/login", "feat/資料"];
+    const colors = branches.map(threadBranchColor);
+    expect(colors).toEqual(["#4385cf", "#168d88", "#2496af", "#168d88"]);
+    expect(branches.toReversed().map(threadBranchColor).toReversed()).toEqual(colors);
+  });
+
+  it("distinguishes finished work from quiet checks, abandoned turns and held work", () => {
+    const finished = {
+      ...v2ThreadShell,
+      status: "completed" as const,
+      latestRunId: RunId.make("run-finished"),
+      latestRunCompletedAt: v2Now,
+      lastVisitedAt: v2Now,
+    };
+    const signal = (changes: Partial<OrchestrationV2ThreadShell>) =>
+      resolveThreadRowSignal(presentThreadShell(environmentId, { ...finished, ...changes }));
+    expect(signal({})).toBe("done");
+    expect(signal({ status: "failed" })).toBe("failed");
+    expect(signal({ status: "failed", lastErrorClass: "usage_limit" })).toBe("limited");
+    expect(signal({ latestRunQuiet: true })).toBe("ready");
+    for (const status of ["cancelled", "interrupted", "rolled_back"] as const) {
+      expect(signal({ status })).toBe("ready");
+    }
+    const task = { taskId: "server", kind: "command" as const };
+    expect(signal({ pendingBackgroundTasks: [task] })).toBe("done");
+    expect(signal({ pendingBackgroundTasks: [{ ...task, awaited: true }] })).toBe("waiting");
+  });
+
+  it("keeps a read failure visible while letting a later reminder take precedence", () => {
+    const row = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      status: "failed",
+      latestRunId: RunId.make("failed"),
+      latestRunCompletedAt: v2Now,
+      lastVisitedAt: v2Now,
+    });
+    const read = resolveThreadRowActivity(row, true);
+    const unread = resolveThreadRowActivity(
+      { ...row, lastVisitedAt: "2026-06-19T00:00:00Z" },
+      true,
+    );
+    expect(read).toEqual({ status: "failed", isUnread: false, showsWoke: true });
+    expect(unread).toEqual({ status: "failed", isUnread: true, showsWoke: false });
+    const inactive = { isWoke: false, isSelected: false, isActive: false };
+    expect(shouldRecedeThreadListRow({ ...read, ...inactive })).toBe(true);
+    expect(shouldRecedeThreadListRow({ ...unread, ...inactive })).toBe(false);
+    expect(resolveThreadRowActivity(row, false).showsWoke).toBe(false);
+  });
+
+  it("does not mark a group done while a running sibling loses its connection", () => {
+    const done = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      status: "completed",
+      latestRunId: RunId.make("finished"),
+      latestRunCompletedAt: v2Now,
+      lastVisitedAt: v2Now,
+    });
+    const active = presentThreadShell(environmentId, {
+      ...v2ThreadShell,
+      status: "running",
+      latestRunId: RunId.make("active"),
+    });
+    for (const connectionPhase of ["connecting", "reconnecting", "offline"] as const) {
+      const pending = { ...active, connectionPhase };
+      expect(resolveProjectFolderDot([done, pending])).toBe(connectionPhase);
+      expect(resolveProjectFolderDot([pending, done])).toBe(connectionPhase);
+      expect(resolveProjectFolderDot([pending, { ...done, hasPendingApprovals: true }])).toBe(
+        "attention",
+      );
+    }
   });
 
   it("asks for input while the agent waits on work only the user can finish", () => {

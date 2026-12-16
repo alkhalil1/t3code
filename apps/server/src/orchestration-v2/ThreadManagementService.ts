@@ -500,6 +500,7 @@ export interface ThreadManagementServiceShape {
       ShellSnapshotOptions,
       | "location"
       | "projectId"
+      | "groupedOnly"
       | "unsettledOnly"
       | "activityCandidatesOnly"
       | "worktreePath"

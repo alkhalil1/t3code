@@ -14,6 +14,7 @@ import {
   ServerSettings,
   type T3ProjectFile,
   type ServerSettingsPatch,
+  type ThreadOrganizationRule,
 } from "@t3tools/contracts";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
@@ -33,6 +34,24 @@ import { resolveVersionMismatch } from "../../versionSkew";
 import type { ResolvedSettingsScope } from "./settingsScope";
 
 export type ScopedSettingsPatch = ServerSettingsPatch & ClientSettingsPatch;
+
+/** The rules have no stable row IDs. Never overwrite a different rule at an old index. */
+export function threadRuleEditIndex(
+  rules: readonly ThreadOrganizationRule[],
+  original: ThreadOrganizationRule | undefined,
+  index: number,
+): number {
+  if (!original) return rules.length;
+  const matches = (rule: ThreadOrganizationRule) =>
+    rule.groupId === original.groupId &&
+    rule.projectId === original.projectId &&
+    rule.phrases.length === original.phrases.length &&
+    rule.phrases.every((phrase, i) => original.phrases[i] === phrase);
+  const atIndex = rules[index];
+  if (atIndex && matches(atIndex)) return index;
+  const first = rules.findIndex(matches);
+  return first === rules.findLastIndex(matches) ? first : -1;
+}
 
 interface ScopedSettingsEnvironment {
   readonly environmentId: EnvironmentId;
@@ -645,12 +664,22 @@ type ScopedSettingsPlan = ReturnType<typeof planScopedSettingsPatch>;
 
 type ScopedSettingsPersistServer = (input: {
   environmentId: EnvironmentId;
-  input: { patch: ServerSettingsPatch };
+  input: {
+    patch: ServerSettingsPatch;
+    expectedThreadOrganizationRules?: ServerSettings["threadOrganizationRules"];
+  };
 }) => Promise<{
   readonly _tag: "Success" | "Failure";
   readonly cause?: Cause.Cause<unknown>;
   readonly value?: ServerSettings;
 }>;
+
+// A queued write must compare against what the editor saw, even after a newer push.
+function settingsWriteInput(patch: ServerSettingsPatch, original: ServerSettings) {
+  return patch.threadOrganizationRules === undefined
+    ? { patch }
+    : { patch, expectedThreadOrganizationRules: original.threadOrganizationRules };
+}
 
 export async function persistScopedSettingsPatch(
   plan: ScopedSettingsPlan,
@@ -663,7 +692,7 @@ export async function persistScopedSettingsPatch(
       write,
       result: await persistServer({
         environmentId: write.environmentId,
-        input: { patch: write.patch },
+        input: settingsWriteInput(write.patch, write.previous),
       }),
     }),
     persistClient,
@@ -720,7 +749,10 @@ export function createScopedSettingsWriter(
             settings === null ? null : plan(withSettings(environments, environmentId, settings));
           const write =
             replanned?.serverWrites.find((next) => next.environmentId === environmentId) ?? planned;
-          const result = await persistServer({ environmentId, input: { patch: write.patch } });
+          const result = await persistServer({
+            environmentId,
+            input: settingsWriteInput(write.patch, planned.previous),
+          });
           const savedCopy = readSettings(environmentId);
           if (result._tag === "Success" && result.value !== undefined && savedCopy !== null) {
             // A changed copy may be a newer remote push or the delayed echo of our previous save.

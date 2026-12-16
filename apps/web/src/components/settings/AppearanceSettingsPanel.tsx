@@ -346,6 +346,20 @@ export function AppearanceSettingsPanel() {
           }
         />
         <ThreadDetailsItemsRow />
+        <SettingsRow
+          {...searchableSetting("clean-sidebar")}
+          devicePreference
+          description={gt`Show compact rows with the title and status above the branch and provider. Turn off to restore your saved rows and project folders.`}
+          control={
+            <Switch
+              checked={settings.cleanSidebarEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ cleanSidebarEnabled: Boolean(checked) })
+              }
+              aria-label={gt`Clean sidebar`}
+            />
+          }
+        />
         <SidebarRowLayoutRow />
         <SettingsRow
           {...searchableSetting("effort-display")}

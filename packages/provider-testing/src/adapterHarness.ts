@@ -195,6 +195,7 @@ export interface OpenHarnessOptions {
 }
 
 export interface StartTurnOptions {
+  readonly approvedAutoProvider?: ProviderAdapter.ProviderAdapterTurnInput["approvedAutoProvider"];
   readonly runId?: RunId;
   readonly attemptId?: RunAttemptId;
   readonly rootNodeId?: NodeId;
@@ -727,6 +728,9 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
         const turnModel = turnOptions.modelSelection ?? modelSelection;
         const turnPolicy = runtimePolicy({ ...policy, ...turnOptions.runtimePolicy });
         const input: ProviderAdapter.ProviderAdapterTurnInput = {
+          ...(turnOptions.approvedAutoProvider
+            ? { approvedAutoProvider: turnOptions.approvedAutoProvider }
+            : {}),
           appThread: thread,
           threadId,
           runId,

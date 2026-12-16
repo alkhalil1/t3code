@@ -25,7 +25,7 @@ import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 const MINUTE = 60_000;
 
 export function exhaustedUsageWindow(
-  provider: ServerProvider | undefined,
+  provider: Pick<ServerProvider, "driver" | "models" | "usageLimits"> | undefined,
   now: number,
   model?: string,
 ) {

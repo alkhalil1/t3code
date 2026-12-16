@@ -29,7 +29,7 @@ import {
   type VcsStatusResult,
 } from "@t3tools/contracts";
 import { mSource, msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
-import { FolderGit2Icon, TerminalIcon } from "lucide-react";
+import { FolderGit2Icon, GitBranchIcon, TerminalIcon } from "lucide-react";
 import type { MessageResolver } from "../i18n/messages";
 import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
@@ -82,6 +82,8 @@ import {
 import type { SidebarThreadSummary } from "../types";
 import { formatWorktreePathForDisplay } from "../worktreeCleanup";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
+import { MiddleTruncate } from "./ui/middle-truncate";
+import { threadBranchColor } from "@t3tools/client-runtime/state/thread-status";
 import {
   PULL_REQUEST_STATE_PRESENTATION,
   PullRequestGlyph,
@@ -1166,21 +1168,23 @@ export function ThreadTerminalStatusButton({
   );
 }
 
-export function ThreadWorktreeIndicator({
+export function ThreadBranchBadge({
   thread,
+  compact,
+  className,
 }: {
   thread: Pick<SidebarThreadSummary, "id" | "branch" | "worktreePath">;
+  compact: boolean;
+  className?: string;
 }) {
   const gt = useGT();
+  const { branch } = thread;
+  if (!branch) return null;
   const worktreePath = thread.worktreePath?.trim();
-  if (!worktreePath) {
-    return null;
-  }
-
-  const displayPath = formatWorktreePathForDisplay(worktreePath);
-  const tooltip = thread.branch
-    ? gt`Worktree: ${{ path: displayPath }} (${{ branch: thread.branch }})`
-    : gt`Worktree: ${{ path: displayPath }}`;
+  const Icon = worktreePath ? FolderGit2Icon : GitBranchIcon;
+  const tooltip = worktreePath
+    ? gt`Worktree: ${{ path: formatWorktreePathForDisplay(worktreePath) }} (${{ branch }})`
+    : gt`Branch: ${{ branch }}`;
 
   return (
     <SharedTooltipTrigger
@@ -1188,14 +1192,23 @@ export function ThreadWorktreeIndicator({
         <span
           role="img"
           aria-label={tooltip}
-          data-testid={`thread-worktree-${thread.id}`}
-          className="inline-flex items-center justify-center"
+          data-testid={worktreePath ? `thread-worktree-${thread.id}` : undefined}
+          className={cn(
+            "inline-flex items-center gap-1 text-xs text-secondary-label",
+            compact ? "shrink-0" : "min-w-0 rounded-sm bg-foreground/5 px-1",
+            className,
+          )}
         />
       }
       side="top"
       label={tooltip}
     >
-      <FolderGit2Icon className="size-3.5 shrink-0 text-icon-muted" />
+      <Icon
+        aria-hidden
+        className="size-3.5 shrink-0"
+        style={{ color: threadBranchColor(branch) }}
+      />
+      {compact ? null : <MiddleTruncate value={branch} showTitle={false} />}
     </SharedTooltipTrigger>
   );
 }

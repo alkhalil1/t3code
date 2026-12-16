@@ -22,6 +22,8 @@ import {
 } from "../ChatView.logic";
 import { isUsageLimitsCommand } from "@t3tools/shared/usageLimits";
 import { isSkillReloadCommand } from "@t3tools/client-runtime/providerSkills";
+import { autoExpiry, canLaunchAutoPick } from "../../autoModel";
+import { getClientSettings } from "../../hooks/useSettings";
 import {
   AuthOrchestrationOperateScope,
   type ComposerContextRecord,
@@ -33,6 +35,7 @@ import {
   type ScopedThreadRef,
   type ThreadContextRecord,
   type ThreadId,
+  type UnifiedSettings,
   ProviderInteractionMode,
   RuntimeMode,
 } from "@t3tools/contracts";
@@ -259,6 +262,7 @@ interface ComposerSendInput {
   } | null;
   readonly logicalProjectEnvironments: ReturnType<typeof useLogicalProjectEnvironments>;
   readonly providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry>;
+  readonly providerModelPreferences: UnifiedSettings["providerModelPreferences"];
   readonly composerRef: ComposerHandleRef;
   readonly composerDraftTarget: ComposerThreadTarget;
   readonly promptRef: { current: string };
@@ -455,6 +459,7 @@ export function useComposerSend(input: ComposerSendInput) {
     respondingRequestIdsRef.current = respondingRequestIds;
   }, [pendingApprovals, respondingRequestIds]);
 
+  const readCurrentInput = useStableCallback(() => input);
   const onSend = async (
     e?: { preventDefault: () => void },
     dispatchMode: ComposerDispatchMode = "auto",
@@ -554,6 +559,83 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       return;
     }
+    const autoPick = draftId
+      ? useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.autoPick
+      : undefined;
+    const revalidateAuto = () => {
+      if (!autoPick) return undefined;
+      const live = readCurrentInput();
+      const store = useComposerDraftStore.getState();
+      const session = draftId && store.getDraftSession(draftId);
+      const draft = store.getComposerDraft(composerDraftTarget);
+      const composer = live.composerRef.current;
+      const context = composer?.getSendContext();
+      const rules = getClientSettings().autoModelRules;
+      const validation = {
+        entries: live.providerInstanceEntries,
+        environmentId: live.environmentId,
+        preferences: live.providerModelPreferences,
+        rules,
+        runtimeMode: live.runtimeMode,
+        now: Date.now(),
+      };
+      if (
+        !autoPick.fingerprint ||
+        !session ||
+        session.promotedTo ||
+        session.threadId !== activeThread.id ||
+        session.environmentId !== environmentId ||
+        !isCurrentRouteThread() ||
+        live.draftId !== draftId ||
+        !live.isLocalDraftThread ||
+        live.isServerThread ||
+        live.runtimeMode !== runtimeMode ||
+        live.composerDraftTarget !== draftId ||
+        live.activeThread?.id !== activeThread.id ||
+        live.needsLoadBalancing ||
+        readPendingEnvironmentChange() !== null ||
+        readEnvironmentPresentation(environmentId)?.serverConfig?.environment.capabilities
+          .autoLaunchGuard !== true ||
+        draft?.autoPick !== autoPick ||
+        draft.activeProvider !== autoPick.instanceId ||
+        !context ||
+        !sendCtx ||
+        directAnnotation ||
+        detachedOverride ||
+        startsSideChat ||
+        composer?.hasPendingAttachments() ||
+        countPreparingComposerImages(composerTargetKey(composerDraftTarget)) ||
+        draftHasNonPromptContent(composerDraftTarget) ||
+        context.prompt !== promptAtSend ||
+        [sendCtx, context].some(
+          (ctx) =>
+            ctx.multipleModelSelections !== null ||
+            !ctx.providerAvailable ||
+            ctx.autoModeBlocked !== false ||
+            ctx.selectedPromptEffort !== "max" ||
+            ctx.images.length ||
+            ctx.files.length ||
+            ctx.terminalContexts.length ||
+            ctx.reviewComments.length ||
+            ctx.previewAnnotations.length ||
+            ctx.threadContexts.length ||
+            ctx.environmentContexts.length ||
+            !canLaunchAutoPick(autoPick, ctx.selectedModelSelection, validation),
+        )
+      ) {
+        setThreadError(
+          activeThread.id,
+          m(
+            msg(
+              "Auto can no longer verify this selection. Choose a model manually before sending.",
+            ),
+          ),
+        );
+        return null;
+      }
+      return { fingerprint: autoPick.fingerprint, expiresAt: autoExpiry(autoPick.category, rules) };
+    };
+    if (revalidateAuto() === null) return;
     if (needsLoadBalancing) {
       const draft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       toastManager.add({
@@ -619,6 +701,7 @@ export function useComposerSend(input: ComposerSendInput) {
         };
       }
     }
+    if (heldForImages && revalidateAuto() === null) return;
     const startDraftAttachmentUploads = (
       attachments: ReadonlyArray<ComposerImageAttachment | ComposerFileAttachment>,
     ) => {
@@ -1462,6 +1545,17 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    // Nothing may await between the last check of a text-only Auto send and launch.
+    const autoGuard = revalidateAuto();
+    if (
+      autoGuard === null ||
+      (autoGuard &&
+        (outgoingMessageContext || composerAttachmentsSnapshot.length || compactBeforeSend))
+    ) {
+      sendInFlightRef.current = false;
+      setDockedDraftHeroThreadKey((current) => (current === activeThreadKey ? null : current));
+      return;
+    }
     if (sendQueuesBehindSetup) {
       setSetupQueueSendThreadKey(activeThreadKey);
     } else if (isCurrentRouteThread()) {
@@ -1480,12 +1574,14 @@ export function useComposerSend(input: ComposerSendInput) {
       );
     }
 
-    const turnAttachmentsPromise = prepareTurnAttachments({
-      environmentId,
-      attachments: composerAttachmentsSnapshot,
-      usesAttachmentUploads: turnUsesAttachmentUploads,
-      draftTarget: composerDraftTarget,
-    });
+    const turnAttachmentsPromise = autoGuard
+      ? Promise.resolve([])
+      : prepareTurnAttachments({
+          environmentId,
+          attachments: composerAttachmentsSnapshot,
+          usesAttachmentUploads: turnUsesAttachmentUploads,
+          draftTarget: composerDraftTarget,
+        });
     if (multipleModelSelections !== null) {
       await sendToMultipleModels({
         threadId: threadIdForSend,
@@ -1586,14 +1682,16 @@ export function useComposerSend(input: ComposerSendInput) {
       }
     }
 
-    const turnAttachmentsResult = await settlePromise(async () => {
-      const turnAttachments = await turnAttachmentsPromise;
-      const liveFileBlockReason = readLiveAttachmentCapabilities().fileBlockReason;
-      if (liveFileBlockReason !== null) {
-        throw new Error(liveFileBlockReason);
-      }
-      return turnAttachments;
-    });
+    const turnAttachmentsResult = autoGuard
+      ? { _tag: "Success" as const, value: [] }
+      : await settlePromise(async () => {
+          const turnAttachments = await turnAttachmentsPromise;
+          const liveFileBlockReason = readLiveAttachmentCapabilities().fileBlockReason;
+          if (liveFileBlockReason !== null) {
+            throw new Error(liveFileBlockReason);
+          }
+          return turnAttachments;
+        });
     if (failure === null && turnAttachmentsResult._tag === "Failure") {
       failure = turnAttachmentsResult;
     }
@@ -1687,6 +1785,7 @@ export function useComposerSend(input: ComposerSendInput) {
       const launch = startThreadTurn({
         environmentId,
         input: {
+          ...(autoGuard ? { autoGuard } : {}),
           threadId: threadIdForSend,
           message: {
             messageId: messageIdForSend,

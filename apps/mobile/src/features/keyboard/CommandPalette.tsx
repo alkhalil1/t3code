@@ -256,6 +256,10 @@ export function CommandPalette(props: {
   const activeThread = useThreadShell(activeThreadRef);
   const visitThread = useAtomCommand(threadEnvironment.visit, { reportFailure: false });
   const savePreferences = useAtomCommand(saveMobilePreferences);
+  const cleanSidebar = useAtomValue(
+    mobilePreferencesAtom,
+    (prefs) => AsyncResult.isSuccess(prefs) && prefs.value.cleanSidebarEnabled === true,
+  );
   const boringSidebarEnabled = useAtomValue(mobilePreferencesAtom, (prefs) =>
     AsyncResult.isSuccess(prefs) && prefs.value.labsWarningAccepted
       ? prefs.value.boringSidebarEnabled === true
@@ -406,7 +410,14 @@ export function CommandPalette(props: {
         run: () => openSettings(navigation, "SettingsArchive"),
       },
     ];
-    if (boringSidebarEnabled !== null) {
+    actions.push({
+      key: "toggleCleanSidebar",
+      kind: "action",
+      title: cleanSidebar ? gt`Turn off clean sidebar` : gt`Turn on clean sidebar`,
+      searchTerms: ["clean sidebar", "session layout", gt`Clean sidebar`],
+      run: () => void savePreferences({ cleanSidebarEnabled: !cleanSidebar }),
+    });
+    if (!cleanSidebar && boringSidebarEnabled !== null) {
       actions.push({
         key: "toggleBoringSidebar",
         kind: "action",
@@ -585,6 +596,7 @@ export function CommandPalette(props: {
     activeThread,
     activeThreadRef,
     boringSidebarEnabled,
+    cleanSidebar,
     savePreferences,
     environments.length,
     canTriage,

@@ -81,8 +81,8 @@ function parseToken(stored: string): Omit<SidebarRowToken, "key"> | null {
 export const MOBILE_DEFAULT_STORED_LAYOUT: DefaultStoredSidebarRowLayout = {
   top: ["projectIcon", "title:wrap", "time"],
   middle: [],
-  bottom: ["environment:wide", "spacer", "pullRequest", "agents"],
-  hidden: ["projectName", "branch:wide", "terminals", "subagents", "issues"],
+  bottom: ["branch:wide", "environment:wide", "spacer", "pullRequest", "agents"],
+  hidden: ["projectName", "terminals", "subagents", "issues"],
   keep: ["middle", "bottom"],
 };
 
@@ -136,6 +136,13 @@ export function resolveSidebarRowLayout(
 }
 
 export const DEFAULT_SIDEBAR_ROW_LAYOUT = resolveSidebarRowLayout({});
+
+export const CLEAN_SIDEBAR_ROW_LAYOUT = resolveSidebarRowLayout({
+  top: ["projectIcon", "title:truncate", "time"],
+  middle: [],
+  bottom: ["branch:wide", "environment:compact", "spacer", "pullRequest", "agents"],
+  hidden: ["projectName", "terminals", "subagents", "issues"],
+});
 
 function storedLines(layout: SidebarRowLayout): Record<SidebarRowLine | "keep", string[]> {
   return {
@@ -260,6 +267,7 @@ export function withoutSidebarRowItem(
   layout: SidebarRowLayout,
   id: SidebarRowItemId,
 ): SidebarRowLayout {
+  if (layout.hidden.some((item) => item.id === id)) return layout;
   return moveSidebarRowToken(layout, id, "hidden", Number.POSITIVE_INFINITY);
 }
 

@@ -108,10 +108,10 @@ import {
   UserFilledIcon,
 } from "../Icons";
 import {
-  hasUnseenCompletion,
-  resolveThreadListRowStatus,
+  resolveThreadRowActivity,
+  resolveThreadRowSignal,
   shouldRecedeThreadListRow,
-  type ThreadListStatus,
+  type ThreadRowSignal,
 } from "@t3tools/client-runtime/state/thread-status";
 import {
   animateSidebarLayoutChanges,
@@ -120,6 +120,7 @@ import {
   type SidebarSection,
   resolveThreadLastVisitedAt,
   resolveWorkingStartedAt,
+  threadSignalColorClass,
   useRetainedValue,
   withoutRemovedCheckout,
   useSidebarRowSubscriptionLease,
@@ -130,7 +131,7 @@ import {
   ThreadLinkedIssueBadgeControl,
   ThreadPullRequestBadgeControl,
   ThreadPullRequestsMiniList,
-  ThreadWorktreeIndicator,
+  ThreadBranchBadge,
   prStatusIndicator,
   terminalStatusFromRunningIds,
   type TerminalStatusIndicator,
@@ -156,6 +157,7 @@ import {
 } from "./SidebarThreadHostPressure";
 import { MiddleTruncate } from "../ui/middle-truncate";
 import {
+  findSidebarRowToken,
   resolveSidebarRowLines,
   sidebarRowItemFlexClassName,
   type SidebarRowItemId,
@@ -410,7 +412,11 @@ function SidebarThreadTooltip({
         {worktreePath ? (
           <div className="flex min-w-0 items-center gap-2">
             <FolderGit2Icon className="size-3 shrink-0 stroke-muted-foreground" />
-            <MiddleTruncate value={formatWorktreePathForDisplay(worktreePath)} className="flex" />
+            <MiddleTruncate
+              value={formatWorktreePathForDisplay(worktreePath)}
+              title={gt`Worktree: ${{ path: formatWorktreePathForDisplay(worktreePath) }}`}
+              className="flex"
+            />
           </div>
         ) : null}
         <SidebarThreadHostPressureLine environmentId={thread.environmentId} threadId={thread.id} />
@@ -720,82 +726,98 @@ export function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; clas
 export function resolveThreadStatusPresentation(
   gt: ReturnType<typeof useGT>,
   input: {
-    readonly status: ThreadListStatus;
-    /** The thread works on an active goal. */
+    readonly status: ThreadRowSignal;
     readonly goal: boolean;
     readonly woke: boolean;
-    readonly unread: boolean;
   },
 ) {
-  return input.status === "preparing" || input.status === "working"
-    ? {
+  const { status } = input;
+  const className = threadSignalColorClass(status);
+  switch (status) {
+    case "connecting":
+    case "reconnecting":
+    case "offline":
+      return {
         label:
-          input.status === "preparing"
+          status === "connecting"
+            ? gt`Connecting`
+            : status === "reconnecting"
+              ? gt`Reconnecting`
+              : gt`Offline`,
+        icon: "connection" as const,
+        className,
+      };
+    case "preparing":
+    case "working":
+      return {
+        label:
+          status === "preparing"
             ? gt`Setting up`
             : input.goal
               ? gt({ context: "thread status: working on a goal" })`Goal`
               : gt({ context: "thread status" })`Working`,
         icon: "working" as const,
-        className: "text-info-foreground",
+        className,
+      };
+    case "waiting":
+      return {
+        label: gt({ context: "thread status" })`Waiting`,
+        icon: "waiting" as const,
+        className,
+      };
+    case "approval":
+      return {
+        label: gt({ context: "thread status: needs approval" })`Approval`,
+        icon: "approval" as const,
+        className,
+      };
+    case "input":
+      return {
+        label: gt({ context: "thread status: needs user input" })`Input`,
+        icon: "input" as const,
+        className,
+      };
+    case "action":
+      return {
+        label: gt({
+          context:
+            "thread status: the agent waits until the user does something outside the thread",
+        })`Needs you`,
+        icon: "action" as const,
+        className,
+      };
+    case "request":
+      return {
+        label: gt({ context: "thread status: guest request" })`Request`,
+        icon: "request" as const,
+        className,
+      };
+    case "limited":
+    case "blocked":
+    case "failed":
+      return {
+        label:
+          status === "limited"
+            ? gt({ context: "thread status: usage limited" })`Limited`
+            : status === "blocked"
+              ? gt`Goal blocked`
+              : gt({ context: "thread status" })`Failed`,
+        icon: "failed" as const,
+        className,
+      };
+    case "ready":
+    case "done":
+      if (input.woke) {
+        return {
+          label: gt({ context: "thread status: woke from snooze" })`Woke`,
+          icon: "woke" as const,
+          className: "text-info-foreground",
+        };
       }
-    : input.status === "waiting"
-      ? {
-          label: gt({ context: "thread status" })`Waiting`,
-          icon: "waiting" as const,
-          className: "text-muted-foreground",
-        }
-      : input.status === "approval"
-        ? {
-            label: gt({ context: "thread status: needs approval" })`Approval`,
-            icon: "approval" as const,
-            className: "text-warning-foreground",
-          }
-        : input.status === "input"
-          ? {
-              label: gt({ context: "thread status: needs user input" })`Input`,
-              icon: "input" as const,
-              className: "text-indigo-600 dark:text-indigo-300",
-            }
-          : input.status === "action"
-            ? {
-                label: gt({
-                  context:
-                    "thread status: the agent waits until the user does something outside the thread",
-                })`Needs you`,
-                icon: "action" as const,
-                className: "text-indigo-600 dark:text-indigo-300",
-              }
-            : input.status === "request"
-              ? {
-                  label: gt({ context: "thread status: guest request" })`Request`,
-                  icon: "request" as const,
-                  className: "text-guest-foreground",
-                }
-              : input.status === "limited"
-                ? {
-                    label: gt({ context: "thread status: usage limited" })`Limited`,
-                    icon: "failed" as const,
-                    className: "text-warning-foreground",
-                  }
-                : input.status === "failed"
-                  ? {
-                      label: gt({ context: "thread status" })`Failed`,
-                      icon: "failed" as const,
-                      className: "text-error-foreground",
-                    }
-                  : input.woke
-                    ? {
-                        label: gt({ context: "thread status: woke from snooze" })`Woke`,
-                        icon: "woke" as const,
-                        className: "text-info-foreground",
-                      }
-                    : input.unread
-                      ? {
-                          label: gt({ context: "thread status" })`Done`,
-                          icon: "done" as const,
-                          className: "text-success-foreground",
-                        }
-                      : null;
+      return status === "done"
+        ? { label: gt({ context: "thread status" })`Done`, icon: "done" as const, className }
+        : null;
+  }
 }
 
 /** Resolves a thread row's status and top-right badge; null `topStatus` leaves the slot to time. */
@@ -805,38 +827,25 @@ export function resolveSidebarThreadStatus(
   wokeAt: string | null,
   gt: ReturnType<typeof useGT>,
 ) {
-  const isUnread = hasUnseenCompletion({ ...thread, lastVisitedAt });
-  const status = resolveThreadListRowStatus({ ...thread, lastVisitedAt });
+  const row = { ...thread, lastVisitedAt };
   const wokeAtDate = wokeAt === null ? null : parseTimestampDate(wokeAt);
   const lastVisitedDate = lastVisitedAt === undefined ? null : parseTimestampDate(lastVisitedAt);
-  const isWoke =
+  const woke =
     wokeAtDate !== null &&
     (lastVisitedDate === null || lastVisitedDate < wokeAtDate) &&
     thread.settledOverride !== "settled";
-  const topStatus =
-    status === "connecting" || status === "reconnecting" || status === "offline"
-      ? {
-          label:
-            status === "connecting"
-              ? gt`Connecting`
-              : status === "reconnecting"
-                ? gt`Reconnecting`
-                : gt`Offline`,
-          icon: "connection" as const,
-          className: "text-muted-foreground",
-        }
-      : resolveThreadStatusPresentation(gt, {
-          status,
-          goal: thread.goal?.status === "active",
-          woke: isWoke,
-          unread: isUnread,
-        });
+  const { status, isUnread, showsWoke: isWoke } = resolveThreadRowActivity(row, woke);
+  const topStatus = resolveThreadStatusPresentation(gt, {
+    status: isWoke ? "ready" : status,
+    goal: thread.goal?.status === "active",
+    woke: isWoke,
+  });
   return { status, topStatus, isWoke, isUnread };
 }
 
 export function ThreadTopStatusLabel(props: {
   topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
-  status: ThreadListStatus;
+  status: ThreadRowSignal;
   thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
 }) {
   const { topStatus, status, thread } = props;
@@ -1293,6 +1302,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-md text-left outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
     variantAction === "unsettle" &&
       !props.isActive &&
+      !topStatus &&
       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
     props.isActive
       ? "bg-sidebar-row-active text-sidebar-foreground light:ring-1 light:ring-inset light:ring-sidebar-border/70 forced-colors:outline-2 forced-colors:outline-solid forced-colors:-outline-offset-2"
@@ -1345,9 +1355,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       </span>
     ) : null;
 
+  const branchToken = findSidebarRowToken(props.layout, "branch");
+  const branch = branchToken && branchToken.line !== "hidden" ? checkoutThread.branch : null;
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
     statusLabel: pendingSync ? gt`Pending` : (topStatus?.label ?? null),
+    branchLabel: branch ? gt`Branch: ${{ branch }}` : null,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -1393,9 +1406,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 titleWraps ? "line-clamp-2 break-words whitespace-normal" : "truncate",
                 shouldRecede
                   ? "text-sidebar-foreground/75 group-hover/sidebar-row:text-sidebar-foreground group-focus-visible/sidebar-row:text-sidebar-foreground"
-                  : status === "failed" && !isUnread && !isWoke
-                    ? "text-sidebar-foreground/95"
-                    : "text-sidebar-foreground",
+                  : "text-sidebar-foreground",
               )
             : cn(
                 "truncate group-focus-within/sidebar-row:text-foreground group-hover/sidebar-row:text-foreground",
@@ -1572,28 +1583,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         {environmentIcon}
       </SharedTooltipTrigger>
     );
-  // A worktree's own icon names its branch too, so icon only keeps it for worktree threads.
-  const compactBranch = checkoutThread.worktreePath?.trim() ? (
-    <ThreadWorktreeIndicator thread={checkoutThread} />
-  ) : checkoutThread.branch ? (
-    <SharedTooltipTrigger
-      render={
-        <span
-          role="img"
-          aria-label={checkoutThread.branch}
-          className="inline-flex shrink-0 items-center"
-        />
-      }
-      side="top"
-      label={checkoutThread.branch}
-    >
-      <GitBranchIcon aria-hidden className="size-3 shrink-0 text-icon-muted" />
-    </SharedTooltipTrigger>
-  ) : null;
-  const worktreeIndicator = <ThreadWorktreeIndicator thread={checkoutThread} />;
-  const branchName = checkoutThread.branch ? (
-    <MiddleTruncate value={checkoutThread.branch} showTitle={false} />
-  ) : null;
+  const branchBadge =
+    branch && branchToken ? (
+      <ThreadBranchBadge
+        thread={checkoutThread}
+        compact={branchToken.token.form === "compact"}
+        className={
+          variant === "slim" || variant === "folder"
+            ? "max-w-[30%]"
+            : sidebarRowItemFlexClassName(branchToken.token, titleStretches)
+        }
+      />
+    ) : null;
   const providerIcon = (
     <SidebarProviderStack
       thread={thread}
@@ -1666,20 +1667,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           </span>
         );
       case "branch":
-        if (!checkoutThread.branch) return null;
-        return token.form === "compact" ? (
-          compactBranch
-        ) : (
-          <span
-            className={cn(
-              "flex items-center gap-1.5 text-secondary-label text-xs",
-              sidebarRowItemFlexClassName(token, titleStretches),
-            )}
-          >
-            {worktreeIndicator}
-            <span className="flex min-w-0">{branchName}</span>
-          </span>
-        );
+        return branchBadge;
       case "terminals":
         return runningTerminalIds.length > 0 ? terminalStatusIcon : null;
       case "subagents":
@@ -1730,10 +1718,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     if (!builtNodes.has(token.key)) builtNodes.set(token.key, itemNode(token));
     return builtNodes.get(token.key) ?? null;
   };
-  const renderLine = (
-    line: Exclude<SidebarRowLine, "hidden">,
-    tokens: ReadonlyArray<SidebarRowToken>,
-  ) => {
+  const renderLine = (tokens: ReadonlyArray<SidebarRowToken>) => {
     return tokens
       .map((token) => ({ token, node: nodeFor(token) }))
       .filter((item) => item.node !== null)
@@ -1818,10 +1803,10 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
           (titleWraps ? (titleGrows ? "min-h-5 items-start" : "h-10 items-start") : "h-5"),
       )}
     >
-      {renderLine("bottom", tokensFor("bottom"))}
+      {renderLine(tokensFor("bottom"))}
     </div>
   );
-  const titleLineItems = renderLine("middle", tokensFor("middle"));
+  const titleLineItems = renderLine(tokensFor("middle"));
   // Matches the rendered height so content-visibility reserves the right space before a row paints.
   // A growing title is hinted at one line: a card that has not painted yet can be one line short.
   // Summed in px at the 16px default, then set in rem so the card grows with the interface font
@@ -1970,7 +1955,9 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               </span>
             ) : multiline ? (
               titleLineItems
-            ) : null}
+            ) : (
+              branchBadge
+            )}
             {pinIndicator}
             {hostPressureIcon}
             {multiline || !shows("terminals") ? null : terminalStatusIcon}
@@ -2014,18 +2001,28 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       <AlarmClockIcon aria-hidden className="size-3" />
                       {props.snoozeWakeLabelText}
                     </span>
-                  ) : (inFolder || isWokeStatus) && topStatus ? (
-                    // Folder rows have no status line, so the status takes the time slot.
-                    // Outline rows keep the room for the title and show the icon alone.
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 text-xs font-medium",
-                        topStatus.className,
-                      )}
+                  ) : topStatus ? (
+                    // Slim rows keep their timestamp and outline rows show only the icon.
+                    <SharedTooltipTrigger
+                      label={topStatus.label}
+                      render={
+                        <span
+                          className={cn(
+                            "inline-flex items-center gap-1 text-xs font-medium",
+                            topStatus.className,
+                          )}
+                        />
+                      }
                     >
                       <TopStatusIcon icon={topStatus.icon} className="size-3" />
-                      {outline ? null : topStatus.label}
-                    </span>
+                      {outline ? null : variant === "slim" && !isWokeStatus ? (
+                        <span className="font-normal text-secondary-label">
+                          <RelativeTimeLabel timestamp={resolveSettledThreadTimestamp(thread)} />
+                        </span>
+                      ) : (
+                        topStatus.label
+                      )}
+                    </SharedTooltipTrigger>
                   ) : outline ? null : (
                     <span className="text-xs">
                       <RelativeTimeLabel
@@ -2192,12 +2189,12 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
               )}
             >
               {draftIndicator}
-              {renderLine("top", topTokens.slice(0, leadingTopTokens))}
+              {renderLine(topTokens.slice(0, leadingTopTokens))}
               {/* Left of the status slot, the pin would slide when hover swaps the
                   label for the wider row controls. */}
               {pinIndicator}
               {hostPressureIcon}
-              {renderLine("top", topTokens.slice(leadingTopTokens))}
+              {renderLine(topTokens.slice(leadingTopTokens))}
             </div>
             {sortable?.isDragging ? (
               dragDestination
@@ -2324,6 +2321,7 @@ const scrollHighlightedResultIntoView = (node: HTMLLIElement | null) => {
 
 export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props: {
   isSettled: boolean;
+  layout: SidebarRowLayout;
   thread: SidebarThreadSummary;
   project: EnvironmentProject | null;
   projectIconFallbacks?: ReadonlyArray<EnvironmentProject> | undefined;
@@ -2349,15 +2347,10 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
   ) => void;
   onFileDropThreads: (threadRef: ScopedThreadRef, files: File[]) => void;
 }) {
+  const gt = useGT();
   const messages = useMessages();
   const thread =
     useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
-  const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
-    statusLabel: null,
-    projectDisplayName: props.projectDisplayName,
-    isActive: props.isRouteActive,
-  });
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   // Results only drag out as chat context; the row keeps its own listbox attributes.
   const { listeners: dragListeners, setNodeRef: setDragNodeRef } = useDraggable({
@@ -2390,6 +2383,20 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
     gitStatus.data,
   );
   const checkoutThread = withoutRemovedCheckout(thread, visibleGitStatus, props.project);
+  const branchToken = findSidebarRowToken(props.layout, "branch");
+  const branch = branchToken && branchToken.line !== "hidden" ? checkoutThread.branch : null;
+  const topStatus = resolveThreadStatusPresentation(gt, {
+    status: resolveThreadRowSignal(thread),
+    goal: thread.goal?.status === "active",
+    woke: false,
+  });
+  const accessibility = resolveSidebarRowAccessibility({
+    title: thread.title,
+    statusLabel: topStatus?.label ?? null,
+    branchLabel: branch ? gt`Branch: ${{ branch }}` : null,
+    projectDisplayName: props.projectDisplayName,
+    isActive: props.isRouteActive,
+  });
   const projectIconFallbacks = props.projectIconFallbacks ?? [];
   const branchMismatch = resolveLocalCheckoutBranchMismatch({
     effectiveEnvMode: thread.worktreePath === null ? "local" : "worktree",
@@ -2524,6 +2531,13 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                 <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
               ) : null}
             </span>
+            {branch ? (
+              <ThreadBranchBadge
+                thread={checkoutThread}
+                compact={branchToken?.token.form === "compact"}
+                className="max-w-[30%]"
+              />
+            ) : null}
             <span id={`${props.resultId}-pr`} className="contents">
               <ThreadSearchPullRequestNumber
                 thread={thread}
@@ -2532,9 +2546,18 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                 settled={props.isSettled}
               />
             </span>
-            <span className="min-w-8 shrink-0 text-right text-xs text-muted-foreground/55 tabular-nums">
-              <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
-            </span>
+            {topStatus ? (
+              <SharedTooltipTrigger
+                label={topStatus.label}
+                render={<span className={topStatus.className} />}
+              >
+                <TopStatusIcon icon={topStatus.icon} className="size-3.5" />
+              </SharedTooltipTrigger>
+            ) : (
+              <span className="min-w-8 shrink-0 text-right text-xs text-muted-foreground/55 tabular-nums">
+                <RelativeTimeLabel timestamp={resolveThreadActivityTimestamp(thread)} />
+              </span>
+            )}
           </span>
           {props.searchMatch ? (
             <ThreadSearchMatchExcerpt

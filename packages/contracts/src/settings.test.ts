@@ -23,6 +23,16 @@ import {
 
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
+
+it("defaults Auto rules for older clients and preserves per-task manual and expiry choices", () => {
+  const legacy = decodeClientSettings({ cleanSidebarEnabled: true });
+  expect(legacy.autoModelRules).toEqual({ coding: 30, design: 30, web: 30 });
+  const autoModelRules = { coding: 0, design: 7, web: 14 } as const;
+  expect(decodeClientSettings(encodeClientSettings({ ...legacy, autoModelRules }))).toMatchObject({
+    autoModelRules,
+    cleanSidebarEnabled: true,
+  });
+});
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
 const decodeProviderInstanceEnvironment = Schema.decodeSync(ProviderInstanceEnvironment);
@@ -249,6 +259,23 @@ it("validates remote device hosts and rejects ambiguous host ids", () => {
     decodeDeviceHostSettings({ deviceHosts: [{ ...host, target: "-oProxyCommand=bad" }] }),
   ).toThrow();
   expect(() => decodeDeviceHostSettings({ deviceHosts: [{ ...host, port: 0 }] })).toThrow();
+});
+
+it("keeps older sidebar settings and turns off malformed grouping rules", () => {
+  expect(decodeClientSettings({ boringSidebarEnabled: true })).toMatchObject({
+    boringSidebarEnabled: true,
+    cleanSidebarEnabled: false,
+  });
+  expect(decodeServerSettings({ threadGroupsEnabled: true }).threadOrganizationRules).toEqual([]);
+  const rules = [{ groupId: "docs", projectId: ProjectId.make("app"), phrases: ["guide"] }];
+  const patch = encodeServerSettingsPatch({ threadOrganizationRules: rules });
+  expect(decodeServerSettingsPatch(patch).threadOrganizationRules).toEqual(rules);
+  const invalid = { threadOrganizationRules: [{ groupId: "docs", phrases: [" "] }] };
+  expect(() => decodeServerSettingsPatch(invalid)).toThrow();
+  expect(decodeServerSettings({ ...invalid, threadGroupsEnabled: true })).toMatchObject({
+    threadGroupsEnabled: true,
+    threadOrganizationRules: [],
+  });
 });
 
 describe("ServerSettings project overrides across versions", () => {

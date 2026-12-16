@@ -21,6 +21,7 @@ import {
   resolveSidebarSweepKeys,
   resolveThreadStatusPill,
   resolveSidebarDropTarget,
+  sidebarGroupCountLabel,
   sidebarMarkerId,
   planSidebarGroupMove,
   planSidebarThreadDrop,
@@ -115,6 +116,13 @@ describe("withoutRemovedCheckout", () => {
   });
 });
 
+it("preserves the partial Settled count alongside a collapsed group's status", () => {
+  expect(sidebarGroupCountLabel(10, true, true)).toBe("10+");
+  expect(sidebarGroupCountLabel(10, true, false)).toBe("10+");
+  expect(sidebarGroupCountLabel(10, false, true)).toBeNull();
+  expect(sidebarGroupCountLabel(10, false, false)).toBe("10");
+});
+
 describe("resolveThreadStatusPill", () => {
   const baseThread = {
     hasActionableProposedPlan: false,
@@ -189,22 +197,34 @@ describe("resolveThreadStatusPill", () => {
     ).toMatchObject({ label: "Plan Ready", pulse: false });
   });
 
-  it("shows completed when there is an unseen completion and no active blocker", () => {
+  it("keeps the outcome after a visit and lets blocked goals and requests take priority", () => {
+    const thread = {
+      ...baseThread,
+      interactionMode: "default" as const,
+      latestRun: makeLatestRun(),
+      lastVisitedAt: "2026-03-09T10:06:00.000Z",
+      runtime: { ...baseThread.runtime, status: "completed" as const, activeRunId: null },
+    };
+    expect(hasUnseenCompletion(thread)).toBe(false);
+    expect(resolveThreadStatusPill({ thread })).toMatchObject({
+      label: "Completed",
+      colorClass: "text-success-foreground",
+      pulse: false,
+    });
+    const blocked = { ...thread, goal: { status: "blocked" as const } };
+    expect(resolveThreadStatusPill({ thread: blocked })).toMatchObject({
+      label: "Goal blocked",
+      colorClass: "text-error-foreground",
+    });
     expect(
-      resolveThreadStatusPill({
-        thread: {
-          ...baseThread,
-          interactionMode: "default",
-          latestRun: makeLatestRun(),
-          lastVisitedAt: "2026-03-09T10:04:00.000Z",
-          runtime: {
-            ...baseThread.runtime,
-            status: "completed",
-            activeRunId: null,
-          },
-        },
-      }),
-    ).toMatchObject({ label: "Completed", pulse: false });
+      resolveThreadStatusPill({ thread: { ...thread, goal: { status: "budget_limited" } } }),
+    ).toMatchObject({
+      label: "Goal reached its token budget",
+      colorClass: "text-error-foreground",
+    });
+    expect(
+      resolveThreadStatusPill({ thread: { ...blocked, hasPendingUserInput: true } }),
+    ).toMatchObject({ label: "Awaiting Input", colorClass: "text-warning-foreground" });
   });
 
   it("shows failed, not completed, when the unseen run failed", () => {

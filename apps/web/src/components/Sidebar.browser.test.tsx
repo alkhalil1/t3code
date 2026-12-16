@@ -25,7 +25,7 @@ import {
   ThreadId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
-import { resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
+import { CLEAN_SIDEBAR_ROW_LAYOUT, resolveSidebarRowLayout } from "./sidebar/sidebarRowLayout";
 import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -862,6 +862,12 @@ describe("sidebar thread card layout", () => {
   // Heights per thread state, in the order above, including the li's py-0.5.
   it.each([
     { name: "default", layout: {}, heights: [82, 82, 82, 82, 82] },
+    {
+      name: "Clean over saved project folders and a hidden branch",
+      clean: true,
+      layout: { hidden: ["branch"] },
+      heights: [58, 58, 58, 58, 58],
+    },
     // Heights are measured back at the 16px default, so the card must scale with its contents.
     {
       name: "default, 20px interface font",
@@ -1058,7 +1064,13 @@ describe("sidebar thread card layout", () => {
     stack.defer(() => style.remove());
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
-    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarRowLayout: layout });
+    const clean = "clean" in row;
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      cleanSidebarEnabled: clean,
+      boringSidebarEnabled: clean,
+      sidebarRowLayout: layout,
+    });
     const shortProject = project("web");
     const longName = "a-project-name-long-enough-to-crowd-any-line-it-is-placed-on";
     const remoteId = EnvironmentId.make("remote");
@@ -1234,7 +1246,18 @@ describe("sidebar thread card layout", () => {
         );
       }
       // The environment shows wherever the layout places it, as on main, even with one machine.
-      const resolved = resolveSidebarRowLayout(layout);
+      const resolved = clean ? CLEAN_SIDEBAR_ROW_LAYOUT : resolveSidebarRowLayout(layout);
+      const branch = thread(state).branch;
+      const label = item
+        .querySelector("[data-testid=sidebar-row-card]")
+        ?.getAttribute("aria-label");
+      const showsBranch =
+        branch !== null && !resolved.hidden.some((token) => token.id === "branch");
+      expect(label?.includes("Branch: "), `${state}: branch announced`).toBe(showsBranch);
+      if (showsBranch) {
+        expect(label).toContain(`Branch: ${branch}`);
+        expect(card.querySelector('[role="img"][aria-label^="Branch: "]')).not.toBeNull();
+      }
       const placesEnvironment = (["top", "middle", "bottom"] as const).some((line) =>
         resolved[line].some((token) => token.id === "environment"),
       );
@@ -1248,6 +1271,12 @@ describe("sidebar thread card layout", () => {
       // Hover swaps the status label for the row's controls.
       await userEvent.hover(card);
       expect(overflowingParts(card), `${state} hovered`).toEqual([]);
+    }
+    if (clean) {
+      expect(getClientSettings()).toMatchObject({
+        boringSidebarEnabled: true,
+        sidebarRowLayout: { hidden: ["branch"] },
+      });
     }
   });
 

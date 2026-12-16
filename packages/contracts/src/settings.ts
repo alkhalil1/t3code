@@ -21,6 +21,7 @@ import {
   ForwardCompatibleOptional,
   OmittedWhenNull,
   ProjectId,
+  ThreadGroupId,
   ThreadId,
   TrimmedNonEmptyString,
   TrimmedString,
@@ -104,6 +105,22 @@ export const SidebarProjectGroupingMode = Schema.Literals([
 ]);
 export type SidebarProjectGroupingMode = typeof SidebarProjectGroupingMode.Type;
 const DEFAULT_SIDEBAR_PROJECT_GROUPING_MODE: SidebarProjectGroupingMode = "repository";
+
+export const MAX_THREAD_ORGANIZATION_RULES = 64;
+export const MAX_THREAD_ORGANIZATION_PHRASES = 16;
+export const MAX_THREAD_ORGANIZATION_PHRASE_LENGTH = 80;
+export const ThreadOrganizationRule = Schema.Struct({
+  groupId: ThreadGroupId,
+  projectId: Schema.optionalKey(ProjectId),
+  phrases: Schema.Array(
+    TrimmedNonEmptyString.check(Schema.isMaxLength(MAX_THREAD_ORGANIZATION_PHRASE_LENGTH)),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_THREAD_ORGANIZATION_PHRASES)),
+});
+export type ThreadOrganizationRule = typeof ThreadOrganizationRule.Type;
+export const ThreadOrganizationRules = Schema.Array(ThreadOrganizationRule).check(
+  Schema.isMaxLength(MAX_THREAD_ORGANIZATION_RULES),
+);
+
 export const MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS = 1;
 export const MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS = 90;
 export const SidebarAutoSettleAfterDays = Schema.Number.check(
@@ -432,7 +449,15 @@ export const VoiceTranscriptionDestination = Schema.Union([
 ]);
 export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination.Type;
 
+const AutoModelRule = Schema.Literals([0, 7, 14, 30]);
+
 export const ClientSettingsSchema = Schema.Struct({
+  // Days of evidence to accept, only when explicitly requested in a new draft. Zero is manual.
+  autoModelRules: Schema.Struct({
+    coding: AutoModelRule,
+    design: AutoModelRule,
+    web: AutoModelRule,
+  }).pipe(Schema.withDecodingDefault(Effect.succeed({ coding: 30, design: 30, web: 30 } as const))),
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
   ),
@@ -568,6 +593,7 @@ export const ClientSettingsSchema = Schema.Struct({
   proactivePanelsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   showSkillsInSlashMenu: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   boringSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  cleanSidebarEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   boringSidebarMultilineRows: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
@@ -1606,6 +1632,11 @@ export const ServerSettings = Schema.Struct({
    * groups and refuses agent edits; threads keep their group.
    */
   threadGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  // Dropping one invalid rule could turn an ambiguous match into a false positive.
+  threadOrganizationRules: ThreadOrganizationRules.pipe(
+    Schema.catchDecoding(() => Effect.succeedSome([])),
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
   /** Beta: durable workflows from the workflows folder of the T3 home. Off runs none of them. */
   workflowsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Skipped top-level runs kept per workflow; older ones are deleted. */
@@ -2159,6 +2190,7 @@ export const ServerSettingsOperation = Schema.Literals([
   "write-file",
   "prepare-directory",
   "write-managed-setting",
+  "write-thread-rules",
   "use-disallowed-provider",
 ]);
 export type ServerSettingsOperation = typeof ServerSettingsOperation.Type;
@@ -2183,6 +2215,9 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
   },
 ) {
   override get message(): string {
+    if (this.operation === "write-thread-rules") {
+      return "The rules or destination groups changed. Refresh and review your changes before saving.";
+    }
     if (this.operation === "write-managed-setting") {
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;
     }
@@ -2337,6 +2372,7 @@ export const ServerSettingsPatch = Schema.Struct({
   hideTaggedThreads: Schema.optionalKey(Schema.Boolean),
   guestSharingEnabled: Schema.optionalKey(Schema.Boolean),
   threadGroupsEnabled: Schema.optionalKey(Schema.Boolean),
+  threadOrganizationRules: Schema.optionalKey(ThreadOrganizationRules),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowSkippedRunsKept: Schema.optionalKey(WorkflowSkippedRunsKept),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),

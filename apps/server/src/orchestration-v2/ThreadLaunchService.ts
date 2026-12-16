@@ -61,6 +61,7 @@ import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import { verifyAutoLaunch } from "@t3tools/shared/autoLaunch";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -107,6 +108,7 @@ export interface ThreadLaunchInitialMessage {
 }
 
 export interface ThreadLaunchInput {
+  readonly autoGuard?: import("@t3tools/contracts").AutoLaunchGuard;
   readonly commandId: CommandId;
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
@@ -147,6 +149,7 @@ type PreparationInput = Pick<
   | "commandId"
   | "projectId"
   | "workspaceStrategy"
+  | "autoGuard"
   | "initialMessage"
   | "linkOrigin"
   | "projectCheckStartedAt"
@@ -728,7 +731,8 @@ const make = Effect.gen(function* () {
     }
     const projectCommandsNow = projectCommandsFor(input, threadId);
     yield* Effect.gen(function* () {
-      const initialMessage = input.initialMessage;
+      // Branch naming uses a separately configured model before the approved session exists.
+      const initialMessage = input.autoGuard ? undefined : input.initialMessage;
       const generateBranchNameFor = Effect.fn("ThreadLaunchService.generateBranchNameFor")(
         function* (cwd: string, message: ThreadLaunchInitialMessage) {
           const settings = resolveProjectSettings(
@@ -1621,7 +1625,9 @@ const make = Effect.gen(function* () {
                 .folderForThread({
                   projectId: input.projectId,
                   threadId: candidateThreadId,
-                  text: input.initialMessage?.text ?? input.title,
+                  text: input.autoGuard
+                    ? "New thread"
+                    : (input.initialMessage?.text ?? input.title),
                 })
                 .pipe(Effect.mapError(mapError(input, "provision-worktree", candidateThreadId))),
               {
@@ -1644,6 +1650,7 @@ const make = Effect.gen(function* () {
                 (yield* ids.allocate
                   .message({ threadId: candidateThreadId, ordinal: 1 })
                   .pipe(Effect.mapError(mapError(input, "dispatch-message", candidateThreadId)))),
+              ...(input.autoGuard ? { autoGuard: input.autoGuard } : {}),
               text: input.initialMessage.text,
               ...(input.initialMessage.scheduledTaskId === undefined
                 ? {}
@@ -1659,8 +1666,33 @@ const make = Effect.gen(function* () {
               ...(input.initialMessage.outputSchema === undefined
                 ? {}
                 : { outputSchema: input.initialMessage.outputSchema }),
-              ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
+              ...(input.generateTitle === true && !input.autoGuard
+                ? { titleSeed: input.title }
+                : {}),
             };
+      // Receipt replay must stay idempotent. A fresh launch must still match the approved account.
+      if (
+        input.autoGuard &&
+        Option.isNone(launchReceipt) &&
+        (input.reuseExistingThread ||
+          !initialMessage ||
+          initialMessage.text.trimStart().startsWith("/") ||
+          initialMessage.attachments.length ||
+          initialMessage.context ||
+          !verifyAutoLaunch(
+            yield* providerRegistry.getProviders,
+            input.modelSelection,
+            input.autoGuard,
+            input.runtimeMode,
+            yield* Clock.currentTimeMillis,
+          ))
+      ) {
+        return yield* mapError(
+          input,
+          "create-thread",
+          candidateThreadId,
+        )("Auto selection is no longer verifiable. Choose a model manually.");
+      }
       const claimDispatch =
         input.reuseExistingThread === true
           ? threads.dispatch({
@@ -1674,8 +1706,8 @@ const make = Effect.gen(function* () {
               commandId: input.commandId,
               threadId: candidateThreadId,
               projectId: input.projectId,
-              title: input.title,
-              ...(input.titleRenamed === true ? { titleRenamed: true } : {}),
+              title: input.autoGuard ? "New thread" : input.title,
+              ...(input.titleRenamed === true && !input.autoGuard ? { titleRenamed: true } : {}),
               modelSelection: input.modelSelection,
               runtimeMode: input.runtimeMode,
               interactionMode: input.interactionMode,
@@ -1721,6 +1753,13 @@ const make = Effect.gen(function* () {
         // claim that carried none, takes it in a command of its own.
         let accepted = claimed;
         if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
+          if (input.autoGuard) {
+            return yield* mapError(
+              input,
+              "dispatch-message",
+              threadId,
+            )("Auto requires a new thread.");
+          }
           const messageCommandId = initialMessageCommandId(input.commandId);
           const messageReceipt = yield* readReceipt(input, messageCommandId);
           messageWasAlreadyAccepted = Option.isSome(messageReceipt);
@@ -1850,6 +1889,7 @@ const make = Effect.gen(function* () {
           yield* schedulePreparation(
             {
               ...preparation,
+              ...(acceptedRun?.autoGuard ? { autoGuard: acceptedRun.autoGuard } : {}),
               commandId,
               ...askedBy,
               workspaceStrategy: preparationStrategy,
@@ -1967,6 +2007,7 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
+        ...(run.autoGuard ? { autoGuard: run.autoGuard } : {}),
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),

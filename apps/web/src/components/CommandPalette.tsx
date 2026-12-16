@@ -529,8 +529,11 @@ function OpenCommandPaletteDialog(props: {
     setHighlightedItemValue(null);
   }
   const clientSettings = useClientSettings(selectCommandPaletteClientSettings);
+  const cleanSidebar = useClientSettings((settings) => settings.cleanSidebarEnabled);
   const boringSidebarEnabled = useClientSettings((settings) =>
-    settings.labsWarningAccepted ? settings.boringSidebarEnabled : null,
+    settings.labsWarningAccepted && !settings.cleanSidebarEnabled
+      ? settings.boringSidebarEnabled
+      : null,
   );
   const moveWorkspace = useAtomCommand(projectEnvironment.moveThreadWorkspace, {
     reportFailure: false,
@@ -1980,6 +1983,15 @@ function OpenCommandPaletteDialog(props: {
   actionItems.push(changeAppearanceItem);
 
   actionItems.push(themeEditorItem);
+
+  actionItems.push({
+    kind: "action",
+    value: "action:toggle-clean-sidebar",
+    title: cleanSidebar ? gt`Turn off clean sidebar` : gt`Turn on clean sidebar`,
+    searchTerms: ["clean sidebar", "session layout", gt`Clean sidebar`],
+    icon: <FolderIcon className={ITEM_ICON_CLASS} />,
+    run: () => updateClientSettings({ cleanSidebarEnabled: !cleanSidebar }),
+  });
 
   if (boringSidebarEnabled !== null) {
     actionItems.push({

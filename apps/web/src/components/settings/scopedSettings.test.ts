@@ -28,6 +28,7 @@ import {
   scopedSettingsAreMixed,
   scopedSettingsSource,
   selectScopedSettingsEnvironments,
+  threadRuleEditIndex,
 } from "./scopedSettings";
 import { resolveSettingsScope } from "./settingsScope";
 import { useUpdateScopedSettings } from "./useScopedSettings";
@@ -133,6 +134,38 @@ const checkout = resolveSettingsScope(
   [group],
   environments,
 );
+
+it("keeps a rule draft aligned across insertions and removals without overwriting a remote edit", () => {
+  const a = { groupId: "docs", phrases: ["guide"] };
+  const b = { groupId: "docs", phrases: ["manual"] };
+  const changed = { ...b, projectId: ProjectId.make("other") };
+  expect(threadRuleEditIndex([{ ...b }], b, 1)).toBe(0);
+  expect(threadRuleEditIndex([a, changed, b], b, 1)).toBe(2);
+  expect(threadRuleEditIndex([a, changed], b, 1)).toBe(-1);
+  expect(threadRuleEditIndex([a], b, 1)).toBe(-1);
+  expect(threadRuleEditIndex([b, a, b], b, 1)).toBe(-1);
+  expect(threadRuleEditIndex([a, b], undefined, 1)).toBe(2);
+});
+
+it("retains the editor's original rules when a queued write observes a remote change", async () => {
+  const old = [{ groupId: "a", phrases: ["guide"] }];
+  const target = environment("Server", { settings: { threadOrganizationRules: old } });
+  const write = createScopedSettingsWriter(() => ({
+    ...DEFAULT_SERVER_SETTINGS,
+    threadOrganizationRules: [...old, { groupId: "b", phrases: ["report"] }],
+  }));
+  const persist = vi.fn().mockResolvedValue({ _tag: "Success" });
+  await write(
+    [target],
+    (current) => planScopedSettingsPatch(named, current, { threadOrganizationRules: [] }),
+    persist,
+    vi.fn(),
+  );
+  expect(persist).toHaveBeenCalledWith({
+    environmentId: server.environmentId,
+    input: { patch: { threadOrganizationRules: [] }, expectedThreadOrganizationRules: old },
+  });
+});
 
 describe("scoped settings targets", () => {
   it("uses the named environment even when a different primary is available", () => {

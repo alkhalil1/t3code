@@ -13,6 +13,7 @@ import {
   NodeId,
   type ProjectId,
   ProviderUserInputAnswers,
+  sameThreadGroup,
   ThreadId,
   ThreadTokenUsageSnapshot,
 } from "@t3tools/contracts";
@@ -233,6 +234,8 @@ export interface EventSinkV2Shape {
     readonly cancelUnsettledEffects?: EffectCancellation;
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
+    /** Null cancels a planned automatic group when the rule changed. */
+    readonly autoGroupId?: string | null;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -1146,11 +1149,39 @@ const layerBase: Layer.Layer<
             }
           }
 
+          let events = input.events;
+          if (input.autoGroupId !== undefined) {
+            // Check all surviving members on the writer. The original member may have left.
+            const group =
+              input.autoGroupId === null
+                ? undefined
+                : yield* projectionStore
+                    .getShellSnapshot({ location: "active", groupId: input.autoGroupId })
+                    .pipe(
+                      Effect.map((snapshot) => ProjectionStore.activeThreadGroups(snapshot)[0]),
+                      Effect.orElseSucceed(() => undefined),
+                    );
+            events = events.map((event) => {
+              if (
+                event.threadId !== input.threadId ||
+                (event.type !== "thread.metadata-updated" &&
+                  event.type !== "thread.unsettled" &&
+                  event.type !== "thread.unsnoozed" &&
+                  event.type !== "thread.model-selection-updated" &&
+                  event.type !== "thread.provider-switched") ||
+                !event.payload.group ||
+                sameThreadGroup(event.payload.group, group)
+              ) {
+                return event;
+              }
+              return { ...event, payload: { ...event.payload, group: undefined } };
+            });
+          }
           const runId = input.updateDelegatedCompletionOnlyRunId;
           const normalized = yield* normalizeEvents(
             runId === undefined
-              ? input.events
-              : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
+              ? events
+              : yield* updateDelegatedCompletionOnly(events, (id) => id === runId),
           );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,

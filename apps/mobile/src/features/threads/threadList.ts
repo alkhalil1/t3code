@@ -255,9 +255,25 @@ export function threadListShowMoreAccessibilityLabel(
   );
 }
 
+export function pendingThreadRowAccessibilityLabel(
+  title: string,
+  isDraft: boolean,
+  branch: string | null,
+  resolve: MessageResolver = mSource,
+) {
+  return [
+    title,
+    isDraft ? resolve(msg("Draft")) : resolve(msg("Sends on reconnect")),
+    branch ? resolve(msg`Branch, ${{ summary: branch }}`) : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
 export function threadListRowAccessibilityLabel(
   input: {
     readonly title: string;
+    readonly branch: string | null;
     readonly variant: ThreadListVariant;
     readonly woke: boolean;
     readonly statusLabel: string | undefined;
@@ -270,16 +286,17 @@ export function threadListRowAccessibilityLabel(
   resolve: MessageResolver = mSource,
 ): string {
   // Mirrors the row's meta line: a card shows Woke, else its status, else the time.
-  const meta =
-    input.variant === "slim"
+  const meta = input.woke
+    ? resolve(msg({ context: "thread came back from snooze" })`Woke`)
+    : input.variant === "slim"
       ? (input.snoozeWakeLabel ?? input.timeLabel)
-      : input.woke
-        ? resolve(msg({ context: "thread came back from snooze" })`Woke`)
-        : (input.statusLabel ?? input.timeLabel);
+      : (input.statusLabel ?? input.timeLabel);
   // Leaves out empty parts, such as a ready row's time label while its Done is hidden.
   return [
     input.title,
+    input.variant === "slim" && !input.woke ? input.statusLabel : null,
     meta,
+    input.branch ? resolve(msg`Branch, ${{ summary: input.branch }}`) : null,
     input.providerNameLabel,
     input.hasQueuedMessages ? resolve(msg("messages queued to send")) : null,
     input.regeneratingTitle ? resolve(msg("regenerating title")) : null,

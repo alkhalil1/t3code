@@ -41,6 +41,10 @@ const testState = vi.hoisted(() => {
       href: `/draft/${request.params.draftId}`,
     }),
   };
+  const resolveOverride = vi.fn((_input: unknown) => ({
+    instanceId: "codex",
+    model: "project-model",
+  }));
   const draftStore = {
     getComposerDraft: vi.fn((draftId: string) => ({ draftId })),
     getDraftSessionByLogicalProjectKey: vi.fn(() => storedDraft),
@@ -79,6 +83,7 @@ const testState = vi.hoisted(() => {
     switchMachine() {
       draftSession = { ...draftSession, environmentId: "environment-primary" };
     },
+    resolveOverride,
     draftStore,
     get projectFileRead() {
       return projectFileRead;
@@ -228,7 +233,7 @@ vi.mock("../composerDraftStore", () => {
 vi.mock("../lib/chatThreadActions", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/chatThreadActions")>()),
   hasExplicitComposerModelSelection: () => testState.draftHasExplicitModelPick,
-  resolveNewThreadModelSelectionOverride: () => ({ instanceId: "codex", model: "project-model" }),
+  resolveNewThreadModelSelectionOverride: testState.resolveOverride,
 }));
 vi.mock("../providerInstances", () => ({ resolveDefaultProviderModelSelection: () => null }));
 vi.mock("../lib/t3ProjectFileDefaults", () => ({
@@ -325,6 +330,29 @@ describe.each([
 });
 
 describe("useNewThreadHandler", () => {
+  it.each([true, false])(
+    "keeps guarded Auto out of the next draft while carrying manual picks (Auto %s)",
+    async (auto) => {
+      testState.reset(null);
+      testState.openEmptyDraft("draft-open");
+      const selection = { instanceId: "codex", model: "chosen" };
+      testState.draftStore.getComposerDraft.mockImplementationOnce((draftId) => ({
+        draftId,
+        activeProvider: "codex",
+        modelSelectionExplicit: true,
+        modelSelectionByProvider: { codex: selection },
+        ...(auto ? { autoPick: { category: "web" } } : {}),
+      }));
+      testState.resolveOverride.mockClear();
+      await useNewThreadHandler()(
+        { environmentId: "environment-ssh", projectId: "project-remote" } as never,
+        { group: { id: "other", name: "Other" } },
+      );
+      expect(testState.resolveOverride).toHaveBeenCalledWith(
+        expect.objectContaining({ carrySelection: auto ? null : selection }),
+      );
+    },
+  );
   it("seeds the prompt into the empty draft that is already open", async () => {
     testState.reset(null);
     testState.openEmptyDraft("draft-open");

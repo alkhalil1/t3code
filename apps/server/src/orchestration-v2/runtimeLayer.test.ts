@@ -1,5 +1,12 @@
+import { autoFingerprint, certifyMaxModels } from "@t3tools/shared/autoLaunch";
+import {
+  makeScriptedProviderAdapter,
+  type ScriptedStartedTurn,
+} from "../../testkit/McpToolkitSupport.ts";
+import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import { FetchHttpClient } from "effect/http";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import { ATTACHMENT_ONLY_BOOTSTRAP_PROMPT } from "@t3tools/shared/composerContextReferences";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -38,6 +45,7 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ModelSelection,
+  type ServerProvider,
   type OrchestrationV2Run,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2RuntimeRequest,
@@ -3863,6 +3871,472 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       yield* assertCancelled;
       assert.isTrue((yield* maintenance.rebuild).valid);
       yield* assertCancelled;
+    }),
+  );
+
+  it.effect(
+    "checks Auto after release before opening and passes approval to the plain first turn",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const registry = yield* ProviderAdapterRegistryV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+          prefix: "t3-auto-worker-",
+        });
+        const projectId = ProjectId.make("auto-worker");
+        const now = yield* DateTime.now;
+        yield* seedProject({
+          projectId,
+          title: "Auto",
+          workspaceRoot: cwd,
+          defaultModelSelection: modelSelection,
+          createdAt: DateTime.formatIso(now),
+        });
+        const selection = { ...modelSelection, options: [{ id: "reasoningEffort", value: "max" }] };
+        const snapshot = (workspaceId: string): ServerProvider => {
+          const auth = {
+            status: "authenticated",
+            email: "a@example.invalid",
+            workspaceId,
+            type: "chatgpt",
+          } as const;
+          return {
+            instanceId: selection.instanceId,
+            driver,
+            auth,
+            checkedAt: DateTime.formatIso(now),
+            status: "ready",
+            installed: true,
+            version: null,
+            enabled: true,
+            skills: [],
+            slashCommands: [],
+            ...certifyMaxModels(auth, [selection.model]),
+            models: [
+              {
+                slug: selection.model,
+                name: "Test",
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "reasoningEffort",
+                      type: "select",
+                      label: "Reasoning",
+                      options: [{ id: "max", label: "Max" }],
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        };
+        let current = snapshot("one");
+        const autoGuard = {
+          fingerprint: autoFingerprint(current, selection.model)!,
+          expiresAt: DateTime.toEpochMillis(now) + 60000,
+        };
+        // Release reads the snapshot once; swapping right after it keeps the worker race out.
+        let swapAfterNextRead = false;
+        const read = vi.spyOn(registry, "getSnapshot").mockImplementation(() =>
+          Effect.sync(() => {
+            const seen = current;
+            if (swapAfterNextRead) {
+              swapAfterNextRead = false;
+              current = snapshot("two");
+            }
+            return seen;
+          }),
+        );
+        const turns: ScriptedStartedTurn[] = [];
+        const adapter = makeScriptedProviderAdapter({
+          ...modelSelection,
+          driver,
+          cwd,
+          capabilities: CodexProviderCapabilities,
+          turns,
+        });
+        const open = vi.spyOn(sessions, "open").mockImplementation((input) =>
+          adapter.openSession(input).pipe(
+            Effect.scoped,
+            Effect.orDie,
+            Effect.map((session) => ({ ...session, checksAutoLaunch: true as const })),
+          ),
+        );
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            open.mockRestore();
+            read.mockRestore();
+          }),
+        );
+        for (const swap of [true, false]) {
+          current = snapshot("one");
+          const threadId = ThreadId.make("guarded-" + swap);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            threadId,
+            projectId,
+            commandId: CommandId.make("create-" + swap),
+            createdBy: "user",
+            creationSource: "web",
+            title: "Withheld prompt",
+            modelSelection: selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            initialMessage: {
+              messageId: MessageId.make("prompt-" + swap),
+              text: "Withheld prompt",
+              titleSeed: "Withheld prompt",
+              attachments: [],
+              autoGuard,
+              workspaceStrategy: { type: "root" },
+            },
+          });
+          const created = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(created.thread.title, "New thread");
+          assert.isUndefined(created.thread.titleRegeneration);
+          const run = created.runs[0]!;
+          swapAfterNextRead = swap;
+          yield* orchestrator.dispatch({
+            type: "prepared-run.release",
+            threadId,
+            runId: run.id,
+            commandId: CommandId.make("release-" + swap),
+          });
+          assert.isFalse(swapAfterNextRead);
+          yield* worker.drain();
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          // Earlier tests in this shared layer can still open their own sessions late.
+          const opensForThread = () =>
+            open.mock.calls.filter(([input]) => input.threadId === threadId).length;
+          const turnsForThread = () => turns.filter((item) => item.turn.appThread.id === threadId);
+          if (swap) {
+            assert.equal(opensForThread(), 0);
+            assert.equal(projection.runs[0]?.status, "failed");
+            assert.isTrue(
+              projection.turnItems.some(
+                (item) => item.type === "error" && item.title === "Auto selection unavailable",
+              ),
+            );
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              threadId,
+              commandId: CommandId.make("followup-after-refusal"),
+              messageId: MessageId.make("manual-followup"),
+              createdBy: "user",
+              creationSource: "web",
+              text: "Only this message",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+            yield* worker.drain();
+            const delivered = turnsForThread();
+            assert.lengthOf(delivered, 1);
+            assert.equal(delivered[0]!.turn.message.text, "Only this message");
+            assert.isUndefined(delivered[0]!.turn.approvedAutoProvider);
+            assert.isEmpty((yield* orchestrator.getThreadProjection(threadId)).contextHandoffs);
+            turns.length = 0;
+            open.mockClear();
+          } else {
+            assert.equal(opensForThread(), 1);
+            const delivered = turnsForThread();
+            assert.lengthOf(delivered, 1);
+            const approval = delivered[0]!.turn.approvedAutoProvider!;
+            assert.equal((yield* approval)?.auth.workspaceId, "one");
+            current = snapshot("two");
+            assert.isUndefined(yield* approval);
+          }
+        }
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("organizes only a new thread's first prompt and honors removal across retries", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projectId = ProjectId.make("organization");
+      yield* seedProject({
+        projectId,
+        title: "Organization",
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: modelSelection,
+        createdAt: DateTime.formatIso(yield* DateTime.now),
+      });
+      const docs = { id: "org-docs", name: "Guides" };
+      const work = { id: "org-work", name: "Work" };
+      const sleeping = { id: "org-sleeping", name: "Later" };
+      const settled = { id: "org-finished", name: "Finished" };
+      const archived = { id: "org-archived", name: "Archived" };
+      const create = (key: string) =>
+        ({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`organization:${key}:create`),
+          threadId: ThreadId.make(`organization:${key}`),
+          projectId,
+          title: "Chosen title",
+          titleRenamed: true,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        }) as const;
+      const message = (id: string, text: string) => ({
+        messageId: MessageId.make(`organization:${id}`),
+        text,
+        attachments: [],
+      });
+      const reply = (key: string, text: string, suffix = "reply") =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "mobile",
+          commandId: CommandId.make(`organization:${key}:${suffix}`),
+          threadId: create(key).threadId,
+          ...message(`${key}:${suffix}`, text),
+          dispatchMode: { type: "queue_after_active" },
+        });
+      const groupOf = (key: string) =>
+        orchestrator
+          .getThreadShell(create(key).threadId)
+          .pipe(Effect.map((shell) => shell!.group ?? null));
+
+      yield* orchestrator.dispatch({ ...create("old"), initialMessage: message("old", "Hello") });
+      yield* orchestrator.dispatch(create("old-draft"));
+      // Seed the saved rules from the directory as it looked before the groups changed.
+      const seedDirectory = Effect.succeed(
+        new Set([docs.id, work.id, sleeping.id, settled.id, archived.id, "missing"]),
+      );
+      yield* settings.updateSettings(
+        {
+          threadGroupsEnabled: true,
+          threadOrganizationRules: [
+            { groupId: docs.id, phrases: ["guide"] },
+            { groupId: work.id, phrases: ["report"] },
+            { groupId: sleeping.id, phrases: ["later"] },
+            { groupId: settled.id, phrases: ["finished"] },
+            { groupId: archived.id, phrases: ["archived"] },
+            { groupId: "missing", phrases: ["removed"] },
+          ],
+        },
+        { expected: [], destinations: seedDirectory },
+      );
+      for (const group of [docs, work, sleeping, settled, archived]) {
+        yield* orchestrator.dispatch({ ...create(group.id), group });
+      }
+      yield* orchestrator.dispatch({
+        type: "thread.settle",
+        commandId: CommandId.make("organization:settle"),
+        threadId: create(settled.id).threadId,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("organization:archive"),
+        threadId: create(archived.id).threadId,
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.snooze",
+        commandId: CommandId.make("organization:snooze"),
+        threadId: create(sleeping.id).threadId,
+        snoozedUntil: "2099-07-25T09:00:00.000Z",
+      });
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const readDirectory = projections
+        .getShellSnapshot({ location: "active", groupedOnly: true })
+        .pipe(Effect.map(ProjectionStore.activeThreadGroups));
+      const directory = yield* readDirectory;
+      assert.deepEqual(
+        directory
+          .filter((group) => group.id.startsWith("org-"))
+          .map((group) => group.id)
+          .sort(),
+        [settled.id, docs.id, sleeping.id, work.id].sort(),
+      );
+      const temp = { id: "org-temp", name: "New group" };
+      const renamed = { ...temp, name: "Renamed" };
+      const group = readDirectory.pipe(
+        Effect.map((groups) => groups.find((item) => item.id === temp.id)),
+      );
+      assert.isUndefined(yield* group);
+      yield* orchestrator.dispatch({ ...create("member"), group: temp });
+      assert.deepEqual(yield* group, temp);
+      const assign = (member: string, destination: typeof temp | null, step: string) =>
+        orchestrator.dispatch({
+          type: "thread.group.set",
+          commandId: CommandId.make("organization:membership:" + step),
+          threadId: create(member).threadId,
+          group: destination,
+        });
+      yield* assign("member", renamed, "rename");
+      assert.deepEqual(yield* group, renamed);
+      yield* orchestrator.dispatch({ ...create("second"), group: renamed });
+      yield* assign("member", null, "remove");
+      assert.deepEqual(yield* group, renamed);
+      yield* assign("second", null, "empty");
+      assert.isUndefined(yield* group);
+      const rules = (yield* settings.getSettings).threadOrganizationRules;
+      const destinations = readDirectory.pipe(
+        Effect.map((groups) => new Set(groups.map((group) => group.id))),
+        Effect.orDie,
+      );
+      const save = (next: typeof rules, expected: typeof rules | undefined) =>
+        settings.updateSettings({ threadOrganizationRules: next }, { expected, destinations });
+      const staleTarget = [...rules, { groupId: temp.id, phrases: ["gone"] }];
+      assert.equal(
+        (yield* save(staleTarget, rules).pipe(Effect.flip)).operation,
+        "write-thread-rules",
+      );
+      assert.equal((yield* save([], undefined).pipe(Effect.flip)).operation, "write-thread-rules");
+      assert.equal(
+        (yield* settings.updateSettings({ threadOrganizationRules: [] }).pipe(Effect.flip))
+          .operation,
+        "write-thread-rules",
+      );
+      const edit = [...rules, { groupId: docs.id, phrases: ["extra"] }];
+      const removal = rules.slice(1);
+      // Both clients read the same rules. The second save must not resurrect a deletion.
+      yield* save(removal, rules);
+      assert.equal((yield* save(edit, rules).pipe(Effect.flip)).operation, "write-thread-rules");
+      assert.deepEqual((yield* settings.getSettings).threadOrganizationRules, removal);
+      yield* save(rules, removal);
+      const reading = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const writer = yield* settings
+        .updateSettings(
+          { threadOrganizationRules: edit },
+          {
+            expected: rules,
+            destinations: Deferred.succeed(reading, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(destinations),
+            ),
+          },
+        )
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(reading);
+      const concurrentDelete = yield* save(removal, rules).pipe(
+        Effect.flip,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(writer);
+      assert.equal((yield* Fiber.join(concurrentDelete)).operation, "write-thread-rules");
+      assert.deepEqual((yield* settings.getSettings).threadOrganizationRules, edit);
+      yield* save(rules, edit);
+      const read = projections.getShellSnapshot;
+      for (const change of ["disable", "retarget"] as const) {
+        const spy = vi
+          .spyOn(projections, "getShellSnapshot")
+          .mockImplementation((options) =>
+            read(options).pipe(
+              Effect.tap(() =>
+                options?.groupId === docs.id
+                  ? settings
+                      .updateSettings(
+                        change === "disable"
+                          ? { threadGroupsEnabled: false }
+                          : { threadOrganizationRules: [{ groupId: work.id, phrases: ["guide"] }] },
+                        { expected: rules, destinations },
+                      )
+                      .pipe(Effect.orDie)
+                  : Effect.void,
+              ),
+            ),
+          );
+        yield* orchestrator
+          .dispatch({ ...create(change), initialMessage: message(change, "guide") })
+          .pipe(Effect.ensuring(Effect.sync(() => spy.mockRestore())));
+        assert.isNull(yield* groupOf(change));
+        yield* settings.updateSettings(
+          {
+            threadGroupsEnabled: true,
+            threadOrganizationRules: rules,
+          },
+          {
+            expected: (yield* settings.getSettings).threadOrganizationRules,
+            destinations: seedDirectory,
+          },
+        );
+      }
+      const launch = { ...create("new"), initialMessage: message("new", "Write a guide.") };
+      yield* orchestrator.dispatch(launch);
+      assert.deepEqual(yield* groupOf("new"), docs);
+      yield* orchestrator.dispatch({
+        type: "thread.group.set",
+        commandId: CommandId.make("organization:remove"),
+        threadId: launch.threadId,
+        expectedGroup: docs,
+        group: null,
+      });
+      assert.isTrue((yield* orchestrator.dispatch(launch)).replayed);
+      yield* reply("new", "Write a report.");
+      assert.isNull(yield* groupOf("new"));
+      yield* reply("old", "Write a guide.");
+      assert.isNull(yield* groupOf("old"));
+      yield* reply("old-draft", "Write a guide.");
+      assert.isNull(yield* groupOf("old-draft"));
+      yield* orchestrator.dispatch({
+        ...create("agent"),
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* reply("agent", "Write a guide.");
+      assert.isNull(yield* groupOf("agent"));
+      // A draft can be moved or removed before its first real prompt, even from another client.
+      yield* orchestrator.dispatch(create("draft"));
+      for (const group of [work, null]) {
+        yield* orchestrator.dispatch({
+          type: "thread.group.set",
+          commandId: CommandId.make(`organization:draft:${group?.id ?? "remove"}`),
+          threadId: create("draft").threadId,
+          group,
+        });
+      }
+      yield* reply("draft", "A guide");
+      assert.isNull(yield* groupOf("draft"));
+      for (const [key, text, explicit, expected] of [
+        ["maintenance", "/compact", undefined, docs],
+        ["bootstrap", ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, undefined, docs],
+        ["file-only", "[report.pdf](t3-context://v1/file/file-1)", undefined, docs],
+        ["with-file", "Write a guide [report.pdf](t3-context://v1/file/file-1)", undefined, docs],
+        ["nonmatch", "Unrelated task", undefined, null],
+        ["ambiguous", "A report and a guide", undefined, null],
+        ["manual", "A guide", work, work],
+        ["parked", "Later", undefined, sleeping],
+        ["finished", "Finished", undefined, settled],
+        ["archived", "Archived", undefined, null],
+        ["missing", "Removed", undefined, null],
+      ] as const) {
+        yield* orchestrator.dispatch({
+          ...create(key),
+          ...(explicit && { group: explicit }),
+          initialMessage: message(key, text),
+        });
+        yield* reply(key, "A guide");
+        assert.deepEqual(yield* groupOf(key), expected, key);
+      }
+      const shell = (key: string) => orchestrator.getThreadShell(create(key).threadId);
+      assert.isNotNull((yield* shell(sleeping.id))!.snoozedUntil);
+      assert.isNull((yield* shell("parked"))!.snoozedUntil);
+      assert.isNotNull((yield* shell(settled.id))!.settledAt);
+      assert.isNull((yield* shell("finished"))!.settledAt);
+      assert.isNotNull((yield* shell(archived.id))!.archivedAt);
+      yield* orchestrator.dispatch(create("disabled"));
+      yield* settings.updateSettings({ threadGroupsEnabled: false });
+      yield* reply("disabled", "A guide");
+      yield* settings.updateSettings({ threadGroupsEnabled: true });
+      yield* reply("disabled", "A guide again", "again");
+      assert.isNull(yield* groupOf("disabled"));
+      yield* settings.updateSettings(
+        { threadGroupsEnabled: false, threadOrganizationRules: [] },
+        { expected: rules, destinations },
+      );
     }),
   );
 

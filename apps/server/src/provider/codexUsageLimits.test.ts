@@ -1,5 +1,5 @@
 import * as DateTime from "effect/DateTime";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@t3tools/contracts";
 import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -25,26 +25,21 @@ describe("codexRateLimitsToLimits", () => {
         individualLimit: { remainingPercent: 0, resetsAt: 1_796_083_200 },
       },
     });
-    expect(
-      exhaustedUsageWindow(
-        {
-          instanceId: ProviderInstanceId.make("codex"),
-          driver: ProviderDriverKind.make("codex"),
-          enabled: true,
-          installed: true,
-          version: null,
-          status: "ready",
-          auth: { status: "authenticated" },
-          checkedAt,
-          models: [],
-          slashCommands: [],
-          skills: [],
-          usageLimits,
-        },
-        Date.parse(checkedAt),
-        "gpt-6.1-sol",
-      ),
-    ).toBeUndefined();
+    const provider: ServerProvider = {
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt,
+      models: [],
+      slashCommands: [],
+      skills: [],
+      usageLimits,
+    };
+    expect(exhaustedUsageWindow(provider, Date.parse(checkedAt), "gpt-6.1-sol")).toBeUndefined();
   });
 
   it("maps primary and secondary onto the session and weekly windows", () => {

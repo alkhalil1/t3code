@@ -36,8 +36,16 @@ import {
   resolveThreadRouteRef,
 } from "../../threadRoutes";
 import { useUiStateStore } from "../../uiStateStore";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useProjectLookups } from "../CommandPaletteLookups";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { ThreadBranchBadge } from "../ThreadStatusIndicators";
+import {
+  CLEAN_SIDEBAR_ROW_LAYOUT,
+  findSidebarRowToken,
+  resolveSidebarRowLayout,
+  type SidebarRowItemForm,
+} from "../sidebar/sidebarRowLayout";
 import { sidebarProviderEntriesAtom } from "../Sidebar";
 import { resolveThreadLastVisitedAt, threadShortcutContext } from "../Sidebar.logic";
 import {
@@ -274,6 +282,13 @@ function RecentThreadList(props: {
   const { open } = props.view;
   const headingId = useId();
   const { projectByKey } = useProjectLookups();
+  const branchForm = useClientSettings((settings) => {
+    const layout = settings.cleanSidebarEnabled
+      ? CLEAN_SIDEBAR_ROW_LAYOUT
+      : resolveSidebarRowLayout(settings.sidebarRowLayout);
+    const branch = findSidebarRowToken(layout, "branch");
+    return branch && branch.line !== "hidden" ? branch.token.form : null;
+  });
   const providerEntriesByEnvironment = useAtomValue(sidebarProviderEntriesAtom);
   const environmentMachineById = useEnvironmentMachines();
   const environmentLabelById = new Map(
@@ -310,6 +325,7 @@ function RecentThreadList(props: {
                 threadKey={key}
                 index={index}
                 view={props.view}
+                branchForm={branchForm}
                 projectByKey={projectByKey}
                 environmentLabelById={environmentLabelById}
                 environmentMachineById={environmentMachineById}
@@ -345,6 +361,7 @@ function RecentThreadRow(props: {
   readonly threadKey: string;
   readonly index: number;
   readonly view: SwitcherView;
+  readonly branchForm: SidebarRowItemForm | null;
   readonly projectByKey: ReadonlyMap<string, EnvironmentProject>;
   readonly environmentLabelById: ReadonlyMap<string, string>;
   readonly environmentMachineById: ReadonlyMap<string, EnvironmentMachineKind>;
@@ -364,6 +381,7 @@ function RecentThreadRow(props: {
   const selected = index === view.open.highlight;
   const project = props.projectByKey.get(`${thread.environmentId}:${thread.projectId}`) ?? null;
   const environmentLabel = props.environmentLabelById.get(thread.environmentId) ?? null;
+  const branch = props.branchForm === null ? null : thread.branch;
   const { status, topStatus } = resolveSidebarThreadStatus(
     thread,
     resolveThreadLastVisitedAt(thread.lastVisitedAt, localLastVisitedAt),
@@ -374,6 +392,7 @@ function RecentThreadRow(props: {
     thread.title,
     project?.title,
     environmentLabel,
+    branch ? gt`Branch: ${{ branch }}` : null,
     topStatus?.label,
     current ? gt({ context: "the thread you are on now" })`current` : null,
     gt`${{ position: index + 1 }} of ${{ count: view.open.order.length }}`,
@@ -412,6 +431,13 @@ function RecentThreadRow(props: {
         </span>
         <span className="flex h-4 min-w-0 items-center gap-1.5 text-secondary-label text-xs">
           {project ? <span className="max-w-[40%] shrink-0 truncate">{project.title}</span> : null}
+          {branch ? (
+            <ThreadBranchBadge
+              thread={thread}
+              compact={props.branchForm === "compact"}
+              className="max-w-[40%]"
+            />
+          ) : null}
           {environmentLabel !== null ? (
             <>
               {project ? <span className="shrink-0 text-muted-foreground/70">·</span> : null}

@@ -208,8 +208,9 @@ import {
 } from "./DispatchModeLimit.ts";
 import {
   applyToProjection,
+  activeThreadGroups,
   emptyProjection,
-  isSnoozed,
+  groupMemberAsleep,
   threadShellFromProjection,
   ProjectionStoreV2,
   type ProjectionRecordField,
@@ -224,7 +225,7 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
-import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
+import { approvedAutoProvider, ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
@@ -251,6 +252,12 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { newGroupFor } from "./threadGroups.ts";
+import {
+  canOrganizeNewThread,
+  isDirectUserPrompt,
+  matchThreadGroupId,
+  organizationPrompt,
+} from "./threadOrganization.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
@@ -4589,12 +4596,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (yield* serverSettings.getSettings.pipe(Effect.orDie)).threadGroupsEnabled
         ? command.group
         : undefined;
+    const organizationPending =
+      canOrganizeNewThread(command) &&
+      (yield* serverSettings.getSettings.pipe(
+        Effect.map(
+          (settings) => settings.threadGroupsEnabled && settings.threadOrganizationRules.length > 0,
+        ),
+        Effect.orElseSucceed(() => false),
+      ));
     const thread: OrchestrationV2AppThread = {
       createdBy: command.createdBy,
       creationSource: command.creationSource,
       id: command.threadId,
       projectId: command.projectId,
-      title: command.title,
+      title: command.initialMessage?.autoGuard ? "New thread" : command.title,
       ...(command.titleRenamed === true ? { titleRenamed: true } : {}),
       providerInstanceId: command.modelSelection.instanceId,
       modelSelection: command.modelSelection,
@@ -4604,6 +4619,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreePath: command.worktreePath,
       ...(command.toolOverrides === undefined ? {} : { toolOverrides: command.toolOverrides }),
       ...(group === undefined ? {} : { group }),
+      ...(organizationPending ? { organizationPending } : {}),
       activeProviderThreadId: null,
       pullRequests: [],
       ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
@@ -5085,7 +5101,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: "Group monograms must contain at most two characters.",
         });
       }
-      if (sameThreadGroup(command.group, thread.group)) return;
+      if (!thread.organizationPending && sameThreadGroup(command.group, thread.group)) return;
     }
     if (
       command.type === "thread.metadata.update" &&
@@ -5630,17 +5646,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .getShellSnapshot({ location: "active", unsettledOnly: true, groupId: command.group.id })
         .pipe(mapDispatchError(command))).threads;
       const nowMs = DateTime.toEpochMillis(now);
-      // As the client shows it: a wait marked for the user after the snooze wakes the member.
-      const asleep = (member: (typeof members)[number]) =>
-        isSnoozed(member, nowMs) &&
-        !(member.pendingBackgroundTasks ?? []).some(
-          (task) =>
-            task.needsUserAction === true &&
-            (member.snoozedAt == null ||
-              task.needsUserActionAt === undefined ||
-              DateTime.toEpochMillis(member.snoozedAt) < Date.parse(task.needsUserActionAt)),
-        );
-      if (members.length > 0 && members.every(asleep)) {
+      if (members.length > 0 && members.every((member) => groupMemberAsleep(member, nowMs))) {
         const projection = yield* loadProjectionForCommand(command, ["runs", "runtimeRequests"], {
           turnItemTypes: [],
         });
@@ -5808,12 +5814,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.tool-overrides.set":
           return { ...thread, toolOverrides: command.toolOverrides };
-        case "thread.group.set":
+        case "thread.group.set": {
+          const grouped = { ...thread, group: command.group, organizationPending: undefined };
           return groupSnoozedUntil === null
-            ? { ...thread, group: command.group }
+            ? grouped
             : {
-                ...thread,
-                group: command.group,
+                ...grouped,
                 snoozedUntil: groupSnoozedUntil,
                 limitRecovery: thread.limitRecovery
                   ? { ...thread.limitRecovery, snooze: false }
@@ -5821,6 +5827,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 snoozedAt: now,
                 updatedAt: now,
               };
+        }
         case "thread.tag.set": {
           const current = thread.tags ?? [];
           return {
@@ -8163,10 +8170,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
   });
 
+  type PlannedGroup = { readonly id: string; readonly projectId: ProjectId; readonly text: string };
+  const firstPromptGroup = Effect.fn("Orchestrator.firstPromptGroup")(function* (
+    thread: OrchestrationV2AppThread,
+    text: string,
+  ) {
+    // A manual removal leaves an explicit null. A fork or subagent can inherit pending metadata.
+    if (thread.group !== undefined || thread.lineage.parentThreadId !== null) return undefined;
+    const settings = yield* serverSettings.getSettings;
+    if (!settings.threadGroupsEnabled) return undefined;
+    const groupId = matchThreadGroupId(settings.threadOrganizationRules, thread.projectId, text);
+    if (groupId === undefined) return undefined;
+    const snapshot = yield* projectionStore.getShellSnapshot({
+      location: "active",
+      groupId,
+    });
+    // A rule targets a section. Settlement and snooze belong to its individual threads.
+    return activeThreadGroups(snapshot)[0];
+  });
+
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    onAutomaticGroup?: (group: PlannedGroup) => void,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -8388,8 +8415,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
-    if (projection.thread.lastVisitedAt === null && !isNativeMaintenanceCommand(command)) {
+    const maintenance = isNativeMaintenanceCommand(command);
+    const prose =
+      onAutomaticGroup &&
+      projection.thread.organizationPending &&
+      !maintenance &&
+      isDirectUserPrompt(command)
+        ? organizationPrompt(command.text)
+        : "";
+    const firstPrompt = prose.length > 0;
+    if (!maintenance && (projection.thread.lastVisitedAt === null || firstPrompt)) {
       const now = yield* DateTime.now;
+      // Resolve once with the send. A lookup failure leaves the thread ungrouped.
+      const group = firstPrompt
+        ? yield* firstPromptGroup(projection.thread, prose).pipe(
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+      if (group)
+        onAutomaticGroup?.({ id: group.id, projectId: projection.thread.projectId, text: prose });
       // Null keeps imported history read. The first fresh dispatch establishes
       // a read watermark so its completion can be unread on every client.
       // Offset it so a completion in the same millisecond is still unread.
@@ -8403,7 +8447,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: {
           ...projection.thread,
-          lastVisitedAt: DateTime.subtract(now, { milliseconds: 1 }),
+          ...(firstPrompt ? { organizationPending: undefined } : {}),
+          ...(group ? { group } : {}),
+          lastVisitedAt:
+            projection.thread.lastVisitedAt ?? DateTime.subtract(now, { milliseconds: 1 }),
         },
       });
       projection = applyToProjection(projection, event);
@@ -8497,7 +8544,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         0 &&
       !hasTitleSetBeforeFirstMessage(projection.thread, command.titleSeed);
     if (
-      !isNativeMaintenanceCommand(command) &&
+      !command.autoGuard &&
+      !maintenance &&
       (seedsUntitledThread ||
         (command.createdBy === "user" &&
           // A draft opened by `/compact` is titled after it, so only a chosen title stays here.
@@ -9674,6 +9722,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         userMessageId: command.messageId,
         rootNodeId,
         activeAttemptId: attemptId,
+        ...(command.autoGuard ? { autoGuard: command.autoGuard } : {}),
         status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
         queuePosition: null,
         requestedAt: now,
@@ -14408,6 +14457,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Run ${command.runId} is not awaiting workspace preparation.`,
         });
       }
+      if (
+        state.run.autoGuard &&
+        !(yield* approvedAutoProvider(providerAdapters, state.run, projection.thread.runtimeMode))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Auto selection changed during preparation. Choose a model manually.",
+        });
+      }
       const now = yield* DateTime.now;
       const checkpointCwd = yield* resolveCheckpointCwd(
         projection.thread,
@@ -18053,6 +18112,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly reason: string;
       };
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
+      readonly autoGroup?: PlannedGroup;
     },
     OrchestratorV2Error
   > {
@@ -18072,6 +18132,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
+    let autoGroup: PlannedGroup | undefined;
+    const onAutomaticGroup = (group: PlannedGroup) => {
+      autoGroup = group;
+    };
     switch (command.type) {
       case "thread.create": {
         yield* dispatchThreadCreate(command, events);
@@ -18081,6 +18145,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             withoutGuestAttribution(initialMessage),
             events,
             effects,
+            onAutomaticGroup,
           );
         }
         break;
@@ -18386,7 +18451,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 text: guestSend.text,
                 context: { version: 1 as const, records: [], guest: guestSend.guest },
               };
-        cancelUnsettledEffects = yield* dispatchMessage(dispatched, events, effects);
+        cancelUnsettledEffects = yield* dispatchMessage(
+          dispatched,
+          events,
+          effects,
+          onAutomaticGroup,
+        );
         yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
         break;
       }
@@ -18683,6 +18753,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       events: yield* Ref.get(events),
       effects: yield* Ref.get(effects),
       ...(cancelUnsettledEffects === undefined ? {} : { cancelUnsettledEffects }),
+      ...(autoGroup === undefined ? {} : { autoGroup }),
       ...(updateDelegatedCompletionOnlyRunId === undefined
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
@@ -18955,43 +19026,63 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
-      .commitCommand({
-        commandId: command.commandId,
-        threadId: commandThreadId(command),
-        commandType: command.type,
-        acceptedAt,
-        events:
-          cancelledTask === undefined
-            ? plan.events
-            : [
-                ...plan.events,
-                yield* makeSystemEvent({
-                  type: "subagent.updated",
-                  threadId: cancelledTask.threadId,
-                  nodeId: cancelledTask.id,
-                  occurredAt: cancelledTask.updatedAt,
-                  payload: cancelledTask,
-                }).pipe(mapDispatchError(command)),
-              ],
-        effects: plan.effects,
-        ...(plan.cancelUnsettledEffects === undefined
-          ? {}
-          : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
-        ...(plan.updateDelegatedCompletionOnlyRunId === undefined
-          ? {}
-          : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorDispatchError({
-              commandId: command.commandId,
-              commandType: command.type,
-              cause,
-            }),
-        ),
-      );
+    const commitInput = {
+      commandId: command.commandId,
+      threadId: commandThreadId(command),
+      commandType: command.type,
+      acceptedAt,
+      events:
+        cancelledTask === undefined
+          ? plan.events
+          : [
+              ...plan.events,
+              yield* makeSystemEvent({
+                type: "subagent.updated",
+                threadId: cancelledTask.threadId,
+                nodeId: cancelledTask.id,
+                occurredAt: cancelledTask.updatedAt,
+                payload: cancelledTask,
+              }).pipe(mapDispatchError(command)),
+            ],
+      effects: plan.effects,
+      ...(plan.cancelUnsettledEffects === undefined
+        ? {}
+        : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
+      ...(plan.updateDelegatedCompletionOnlyRunId === undefined
+        ? {}
+        : { updateDelegatedCompletionOnlyRunId: plan.updateDelegatedCompletionOnlyRunId }),
+    };
+    const planned = plan.autoGroup;
+    const commit = (autoGroupId?: string | null) =>
+      eventSink.commitCommand({
+        ...commitInput,
+        ...(autoGroupId === undefined ? {} : { autoGroupId }),
+      });
+    const committed = yield* (
+      planned
+        ? serverSettings
+            .withSettingsSnapshot((settings) => {
+              const current =
+                settings.threadGroupsEnabled &&
+                matchThreadGroupId(
+                  settings.threadOrganizationRules,
+                  planned.projectId,
+                  planned.text,
+                );
+              return commit(current === planned.id ? planned.id : null);
+            })
+            .pipe(Effect.catchTags({ ServerSettingsError: () => commit(null) }))
+        : commit()
+    ).pipe(
+      Effect.mapError(
+        (cause) =>
+          new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause,
+          }),
+      ),
+    );
 
     if (committed.receipt.status === "rejected") {
       return yield* new OrchestratorCommandPreviouslyRejectedError({

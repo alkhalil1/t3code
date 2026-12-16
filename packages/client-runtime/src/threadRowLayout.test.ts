@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  CLEAN_SIDEBAR_ROW_LAYOUT,
+  findSidebarRowToken,
   insertSidebarRowSpacer,
   MOBILE_DEFAULT_STORED_LAYOUT,
   moveSidebarRowToken,
@@ -19,6 +21,11 @@ const LINES = ["top", "middle", "bottom", "hidden"] as const;
 const VISIBLE_LINES = ["top", "middle", "bottom"] as const;
 
 describe("stored thread row layouts", () => {
+  it("preserves the default mobile card when terminals are already hidden", () => {
+    const stock = resolveSidebarRowLayout({}, MOBILE_DEFAULT_STORED_LAYOUT);
+    expect(withoutSidebarRowItem(stock, "terminals")).toBe(stock);
+  });
+
   it.each([
     {
       name: "unknown ids, junk, and bad forms",
@@ -53,6 +60,16 @@ describe.each([
   { name: "web", defaults: undefined },
   { name: "mobile", defaults: MOBILE_DEFAULT_STORED_LAYOUT },
 ])("$name layout edits", ({ defaults }) => {
+  it("shows branches by default and keeps a previously hidden branch after leaving Clean", () => {
+    const stock = resolveSidebarRowLayout({}, defaults);
+    expect(findSidebarRowToken(stock, "branch")?.line).toBe("bottom");
+    const custom = withoutSidebarRowItem(stock, "branch");
+    const saved = storedSidebarRowLayout(custom, defaults);
+    expect(saved.hidden).toContain("branch:wide");
+    expect(findSidebarRowToken(CLEAN_SIDEBAR_ROW_LAYOUT, "branch")?.line).toBe("bottom");
+    expect(resolveSidebarRowLayout(saved, defaults)).toEqual(custom);
+  });
+
   it("keep every item once, the title visible, and survive a save after any edit sequence", () => {
     const next = random(42);
     const pick = <T>(values: ReadonlyArray<T>) => values[Math.floor(next() * values.length)]!;

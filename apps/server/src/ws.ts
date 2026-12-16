@@ -198,6 +198,7 @@ import {
 import { shellReplayFromChanges } from "./orchestration-v2/ShellChangeLog.ts";
 import {
   ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
+  activeThreadGroups,
   ProjectionStoreThreadNotFoundError,
 } from "./orchestration-v2/ProjectionStore.ts";
 import {
@@ -2259,6 +2260,7 @@ export const layerServerConfigWsRpc = (options: {
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       const config = yield* ServerConfig.ServerConfig;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
       const hostEnvironment = yield* HostProcess.Environment;
       const secretResolver = yield* SecretResolver.SecretResolver;
       const projectService = yield* ProjectService.ProjectService;
@@ -2452,6 +2454,7 @@ export const layerServerConfigWsRpc = (options: {
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* ({
             patch,
+            expectedThreadOrganizationRules,
             providerInstanceMutation,
             sparseResult,
             settingsDefaultsDigest,
@@ -2462,9 +2465,28 @@ export const layerServerConfigWsRpc = (options: {
                 )
               : undefined;
             const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
+            const ruleWrite =
+              patch.threadOrganizationRules === undefined
+                ? undefined
+                : {
+                    expected: expectedThreadOrganizationRules,
+                    destinations: threads
+                      .getShellSnapshot({ location: "active", groupedOnly: true })
+                      .pipe(
+                        Effect.map(
+                          (snapshot) =>
+                            new Set(activeThreadGroups(snapshot).map((group) => group.id)),
+                        ),
+                        Effect.orElseSucceed(() => undefined),
+                      ),
+                  };
             const settings = yield* providerInstanceMutation === undefined
-              ? serverSettings.updateSettings(nextPatch)
-              : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
+              ? serverSettings.updateSettings(nextPatch, ruleWrite)
+              : serverSettings.updateProviderInstance(
+                  providerInstanceMutation,
+                  nextPatch,
+                  ruleWrite,
+                );
             const redacted = ServerSettings.redactServerSettingsForClient(settings, settingsClient);
             return sparseResult === true &&
               settingsDefaultsDigest === SERVER_SETTINGS_DEFAULTS_DIGEST
@@ -3695,6 +3717,17 @@ const layerWsRpc = (
                   }),
               ),
             ),
+          [ORCHESTRATION_V2_WS_METHODS.getThreadGroups]: () =>
+            threadManagement.getShellSnapshot({ location: "active", groupedOnly: true }).pipe(
+              Effect.map(activeThreadGroups),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationV2GetShellSnapshotError({
+                    message: "Failed to load thread groups",
+                    cause,
+                  }),
+              ),
+            ),
           [ORCHESTRATION_V2_WS_METHODS.getThreadTitles]: (input) =>
             threadManagement.getThreadTitles(input.threadIds).pipe(
               Effect.mapError(
@@ -3759,6 +3792,7 @@ const layerWsRpc = (
                         workspaceStrategy,
                       });
                       return yield* ThreadMessageIntake.launchThread({
+                        ...(input.autoGuard ? { autoGuard: input.autoGuard } : {}),
                         ...(projectCheckStartedAt && { projectCheckStartedAt }),
                         commandId: input.commandId,
                         ...(input.threadId === undefined ? {} : { threadId: input.threadId }),

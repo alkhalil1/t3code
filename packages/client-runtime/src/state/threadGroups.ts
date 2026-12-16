@@ -240,12 +240,18 @@ type Listed = Grouped & {
 
 /**
  * The groups a thread can join: one per id among the unarchived `threads`, by name. A group
- * whose members have all settled is left out; reopen it to add threads again.
+ * with only settled members remains a rule destination but stays out of manual menus.
  */
-export function listedThreadGroups(threads: readonly Listed[]): ThreadGroup[] {
+export function listedThreadGroups(
+  threads: readonly Listed[],
+  options?: { includeSettled: boolean },
+): ThreadGroup[] {
   // A member that joined from an older client may lack the icon.
   return [...threadGroups(threads.filter((thread) => thread.archivedAt === null)).values()]
-    .filter((members) => members.some((thread) => thread.settledOverride !== "settled"))
+    .filter(
+      (members) =>
+        options?.includeSettled || members.some((thread) => thread.settledOverride !== "settled"),
+    )
     .map((members) => (members.find((thread) => thread.group?.icon) ?? members[0]!).group!)
     .sort((a, b) => a.name.localeCompare(b.name));
 }

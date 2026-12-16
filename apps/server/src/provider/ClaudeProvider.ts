@@ -1,3 +1,4 @@
+import { certifyMaxModels } from "@t3tools/shared/autoLaunch";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type ClaudeSettings,
@@ -68,10 +69,12 @@ import {
 } from "./claudeUsageLimits.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
-  CLAUDE_EFFORT_LEVELS,
+  claudeEffectiveBaseUrl,
+  type ClaudeSettingsQuery,
+  parseClaudeEffortCapSources,
   capClaudeCatalogEffort,
+  verifiedClaudeMaxModels,
   type ClaudeEffortCapSource,
-  type ClaudeEffortLevel,
   type ClaudeModelCatalog,
   claudeReportedModels,
   formatClaudeVersionUpgradeMessage,
@@ -328,81 +331,6 @@ export type ClaudeCapabilitiesProbe = {
   /** `ANTHROPIC_BASE_URL` in Claude Code's merged settings (or the launch --settings one when unavailable), so launch and managed settings rank as the CLI ranks them. */
   readonly settingsBaseUrl?: string;
 };
-
-function claudeEffectiveBaseUrl(settings: { readonly effective?: unknown } | undefined) {
-  const env =
-    settings?.effective && typeof settings.effective === "object" && "env" in settings.effective
-      ? settings.effective.env
-      : undefined;
-  return env && typeof env === "object" && "ANTHROPIC_BASE_URL" in env
-    ? typeof env.ANTHROPIC_BASE_URL === "string"
-      ? env.ANTHROPIC_BASE_URL
-      : undefined
-    : undefined;
-}
-
-// `getSettings` exists at runtime but is missing from the SDK's `Query` type, and older CLIs
-// reject the control request.
-type ClaudeSettingsQuery = {
-  readonly getSettings?: () => Promise<{
-    readonly effective?: unknown;
-    readonly sources?: unknown;
-  }>;
-};
-
-function parseClaudeMaxEffortLevel(value: unknown): ClaudeEffortLevel | undefined {
-  return CLAUDE_EFFORT_LEVELS.find((level) => level === value);
-}
-
-function parseClaudeModelMaxEffortLevels(
-  modelSettings: unknown,
-): ReadonlyMap<string, ClaudeEffortLevel> | undefined {
-  if (!modelSettings || typeof modelSettings !== "object") return undefined;
-  const levels = new Map<string, ClaudeEffortLevel>();
-  for (const [model, settings] of Object.entries(modelSettings)) {
-    const level = parseClaudeMaxEffortLevel(
-      settings && typeof settings === "object"
-        ? (settings as { readonly maxEffortLevel?: unknown }).maxEffortLevel
-        : undefined,
-    );
-    if (level) levels.set(model, level);
-  }
-  return levels.size > 0 ? levels : undefined;
-}
-
-function parseClaudeEffortCapSource(settings: unknown): ClaudeEffortCapSource | undefined {
-  if (!settings || typeof settings !== "object") return undefined;
-  const { maxEffortLevel, modelSettings } = settings as {
-    readonly maxEffortLevel?: unknown;
-    readonly modelSettings?: unknown;
-  };
-  const level = parseClaudeMaxEffortLevel(maxEffortLevel);
-  const modelMaxEffortLevels = parseClaudeModelMaxEffortLevels(modelSettings);
-  return level || modelMaxEffortLevels
-    ? {
-        ...(level ? { maxEffortLevel: level } : {}),
-        ...(modelMaxEffortLevels ? { modelMaxEffortLevels } : {}),
-      }
-    : undefined;
-}
-
-// `sources` holds each settings file's raw settings. CLIs that report only the merged `effective`
-// settings are read as a single source.
-function parseClaudeEffortCapSources(
-  settings: { readonly effective?: unknown; readonly sources?: unknown } | undefined,
-): ReadonlyArray<ClaudeEffortCapSource> | undefined {
-  const sources = Array.isArray(settings?.sources)
-    ? settings.sources.flatMap((source) => {
-        const parsed = parseClaudeEffortCapSource(
-          source && typeof source === "object"
-            ? (source as { readonly settings?: unknown }).settings
-            : undefined,
-        );
-        return parsed ? [parsed] : [];
-      })
-    : [parseClaudeEffortCapSource(settings?.effective)].filter((source) => source !== undefined);
-  return sources.length > 0 ? sources : undefined;
-}
 
 function parseClaudeInitializationCommands(
   commands: ReadonlyArray<ClaudeSlashCommand> | undefined,
@@ -664,7 +592,11 @@ const probeClaudeCapabilities = (
             : undefined;
         const settings =
           settingsResult && Result.isSuccess(settingsResult) ? settingsResult.success : undefined;
-        const effortCapSources = parseClaudeEffortCapSources(settings);
+        // An empty verified settings read is different from an unavailable one.
+        const effortCapSources =
+          settings?.effective && typeof settings.effective === "object"
+            ? (parseClaudeEffortCapSources(settings) ?? [])
+            : undefined;
         // Without the CLI's merged settings, the launch endpoint still outranks user files and env.
         const settingsBaseUrl = settings ? claudeEffectiveBaseUrl(settings) : launchBaseUrl;
         const account = init.account as
@@ -1005,9 +937,30 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
     },
   });
-  // Claude Code lists gateway models only while its one gateway cache holds this base URL, and
-  // then all of them, including those already configured as custom models.
-  return hasNonCatalogModels ? provider : { ...provider, modelsIncomplete: true };
+  // Claude Code lists gateway models only while its one gateway cache holds this base URL.
+  // A known native slug in the version manifest alone proves neither access nor completeness.
+  const verifiedMaxModels =
+    hasNonCatalogModels &&
+    parsedVersion &&
+    capabilities.apiProvider === "firstParty" &&
+    !customApiEndpoint &&
+    capabilities.subscriptionType &&
+    capabilities.tokenSource &&
+    capabilities.tokenSource !== "none" &&
+    authMetadata?.type === capabilities.subscriptionType &&
+    capabilities.effortCapSources &&
+    capabilities.usage
+      ? verifiedClaudeMaxModels(
+          modelCatalog,
+          capabilities.models ?? [],
+          capabilities.effortCapSources,
+        )
+      : [];
+  return {
+    ...provider,
+    ...(hasNonCatalogModels ? {} : { modelsIncomplete: true }),
+    ...certifyMaxModels(provider.auth, verifiedMaxModels),
+  };
 });
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);

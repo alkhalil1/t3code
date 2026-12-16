@@ -95,6 +95,85 @@ const layer = EventSink.layer.pipe(
   Layer.provide(SqlitePersistence.layerMemory),
 );
 
+it.effect(
+  "drops stale automatic groups from every snapshot and never reapplies them on retry",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = yield* DateTime.now;
+      for (const [key, changed] of [
+        ["removed", { group: null }],
+        ["renamed", { group: { id: "renamed", name: "Manuals" } }],
+        ["archived", { archivedAt: now }],
+        ["disabled", {}],
+        ["survivor", { archivedAt: now }],
+      ] as const) {
+        const group = { id: key, name: "Docs" };
+        if (key === "survivor")
+          yield* sink.write({
+            events: [threadCreatedEvent("keep", makeThread(ThreadId.make("keep"), now, { group }))],
+          });
+        const member = makeThread(ThreadId.make(`member-${key}`), now, { group });
+        const draft = makeThread(ThreadId.make(`draft-${key}`), now, { organizationPending: true });
+        yield* sink.write({
+          events: [
+            threadCreatedEvent(`create-member-${key}`, member),
+            threadCreatedEvent(`create-draft-${key}`, draft),
+          ],
+        });
+        const grouped = { ...draft, organizationPending: undefined, group };
+        const planned = {
+          commandId: CommandId.make(`send-${key}`),
+          commandType: "message.dispatch",
+          threadId: draft.id,
+          autoGroupId: key === "disabled" ? null : group.id,
+          acceptedAt: now,
+          effects: [],
+          events: [
+            {
+              ...threadCreatedEvent(`group-${key}`, grouped),
+              type: "thread.metadata-updated" as const,
+            },
+            {
+              ...threadCreatedEvent(`title-${key}`, { ...grouped, title: "Updated" }),
+              type: "thread.model-selection-updated" as const,
+            },
+          ],
+        };
+        const updateMember = (id: string, thread: OrchestrationV2AppThread) =>
+          sink.write({
+            events: [
+              { ...threadCreatedEvent(`${id}-${key}`, thread), type: "thread.metadata-updated" },
+            ],
+          });
+        yield* updateMember("change", { ...member, ...changed });
+        const result = yield* sink.commitCommand(planned);
+        assert.isTrue(result.committed);
+        assert.lengthOf(result.storedEvents, 2);
+        if (key === "survivor") {
+          assert.deepEqual((yield* projections.getThread(draft.id)).group, group);
+          continue;
+        }
+        for (const { event } of result.storedEvents) {
+          if (
+            event.type === "thread.metadata-updated" ||
+            event.type === "thread.model-selection-updated"
+          ) {
+            assert.isUndefined(event.payload.group);
+          }
+        }
+        const saved = yield* projections.getThread(draft.id);
+        assert.equal(saved.title, "Updated");
+        assert.isUndefined(saved.organizationPending);
+        assert.isUndefined(saved.group);
+        yield* updateMember("restore", member);
+        assert.isFalse((yield* sink.commitCommand(planned)).committed);
+        assert.isUndefined((yield* projections.getThread(draft.id)).group);
+      }
+    }).pipe(Effect.provide(layer)),
+);
+
 it.effect("rejects a planned fork whose source was deleted before it committed", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
