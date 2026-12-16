@@ -138,6 +138,14 @@ export function visibleDeltaRunOrdinals(
   return from === Infinity ? { from: 1, to: 1 } : { from, to };
 }
 
+// A failed guarded launch can have a completed user item even though the provider refused it.
+// Only a completed run is unambiguous when rebuilding portable history without delivery receipts.
+function withheldAutoRuns(runs: readonly OrchestrationV2Run[]) {
+  return new Set(
+    runs.filter((run) => run.autoGuard && run.status !== "completed").map((run) => run.id),
+  );
+}
+
 /** Drops rolled-back runs and cancelled queued messages, which are not part of the conversation. */
 export function visibleConversationItems(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "attempts">,
@@ -148,7 +156,10 @@ export function visibleConversationItems(
     attempts: projection.attempts,
     items,
   });
-  return items.filter(visible);
+  const withheld = withheldAutoRuns(projection.runs);
+  return items.filter(
+    (item) => visible(item) && (item.runId === null || !withheld.has(item.runId)),
+  );
 }
 
 type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "attempts">;
@@ -165,7 +176,7 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
     const throughRuns = source.runs
       .filter((run) => run.ordinal <= throughRun.ordinal && inheritedRunIds.has(run.id))
       .map((run) =>
-        run.status === "rolled_back"
+        run.status === "rolled_back" && !run.autoGuard
           ? {
               ...run,
               status: run.startedAt === null ? ("cancelled" as const) : ("completed" as const),
@@ -629,6 +640,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
               }),
           ),
         );
+      const withheld = withheldAutoRuns(input.runs ?? []);
       const runStatuses = new Map(input.runs?.map((run) => [run.id, run.status]));
       const coverage = handoffCoverage({
         ...input,
@@ -636,7 +648,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       });
       const selected = selectHistory({
         messages: input.items.flatMap((item) => {
-          if ("skipped" in item) return [];
+          if ("skipped" in item || (item.runId !== null && withheld.has(item.runId))) return [];
           const message = historicalMessage(limitCommandOutput(withReplySources(item)));
           return message === null
             ? []

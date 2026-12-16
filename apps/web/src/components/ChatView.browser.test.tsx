@@ -1,3 +1,4 @@
+import { certifyMaxModels } from "@t3tools/shared/autoLaunch";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -27,6 +28,7 @@ import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestA
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
 import {
   ENVIRONMENT_ID,
+  CODEX_PROVIDER,
   PROJECT_ID,
   answerRpc,
   dispatchedCommands,
@@ -109,6 +111,146 @@ vi.mock(import("~/lib/imageCompression"), async (original) => {
       return actual.prepareImageForAttachment(...args);
     },
   };
+});
+
+it("Auto confirms a single account, launches once, and guards a failed draft on retry", async () => {
+  const stylesheet = document.createElement("style");
+  stylesheet.textContent = (await import("~/index.css?inline")).default;
+  document.head.append(stylesheet);
+  using _styles = { [Symbol.dispose]: () => stylesheet.remove() };
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height),
+  };
+  await page.viewport(1400, 900);
+  const checkedAt = "2026-12-15T12:00:00.000Z";
+  using _now = vi.spyOn(Date, "now").mockReturnValue(Date.parse(checkedAt));
+  const model = "gpt-6.3-astra";
+  const auth = {
+    status: "authenticated",
+    type: "chatgpt",
+    email: "test@example.invalid",
+    workspaceId: "workspace-test",
+  } as const;
+  using _environment = installFakeEnvironment([], {
+    providers: [
+      {
+        ...CODEX_PROVIDER,
+        checkedAt,
+        auth,
+        ...certifyMaxModels(auth, [model]),
+        models: [
+          ...CODEX_PROVIDER.models,
+          {
+            slug: model,
+            name: "GPT-6.3 Astra",
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  type: "select",
+                  label: "Reasoning",
+                  options: [
+                    { id: "high", label: "High", isDefault: true },
+                    { id: "max", label: "Max" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const settings = { ...DEFAULT_CLIENT_SETTINGS, onboardingCompletedAt: checkedAt };
+  __setClientSettingsForTests(settings);
+  const draftId = DraftId.make("draft-auto-retry");
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+    threadId: ThreadId.make("auto-retry"),
+    envMode: "worktree",
+    workspaceExplicit: true,
+  });
+  using launch = holdRpc<OrchestrationV2ThreadLaunchInput>(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
+  const gate = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
+    Effect.promise(async () => {
+      if (launch.calls.length === 1) {
+        pending.resolve();
+        await gate.promise;
+      }
+      return { commands: [] };
+    }),
+  );
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toBeVisible();
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await userEvent.click(
+    document.querySelector<HTMLButtonElement>("[data-chat-provider-model-picker]")!,
+  );
+  await userEvent.click(page.getByRole("button", { name: "Auto by task…" }));
+  await userEvent.click(page.getByRole("button", { name: "Web-app UI" }));
+  await expect.element(page.getByText(/workspace-test · gpt-6/)).toBeVisible();
+  expect(launch.calls).toHaveLength(0);
+  const acceptButton = page.getByRole("button", { name: "Use for this thread" });
+  await userEvent.click(acceptButton);
+  const accepted = store.getComposerDraft(draftId)?.autoPick;
+  expect(accepted?.fingerprint).toHaveLength(64);
+  await userEvent.click(editor);
+  await insertText("Build a website");
+  await expect.element(editor).toHaveTextContent("Build a website");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(1));
+  expect(launch.calls[0]).toMatchObject({
+    autoGuard: { fingerprint: accepted!.fingerprint },
+    modelSelection: {
+      instanceId: "codex",
+      model,
+      options: [{ id: "reasoningEffort", value: "max" }],
+    },
+  });
+  expect(store.getDraftSession(draftId)?.promotedTo).toBeTruthy();
+  launch.release();
+  await expect.element(editor).toHaveTextContent("Build a website");
+  expect(store.getComposerDraft(draftId)?.autoPick).toEqual(accepted);
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await pending.promise;
+  __setClientSettingsForTests({
+    ...settings,
+    autoModelRules: { ...settings.autoModelRules, web: 0 },
+  });
+  gate.resolve();
+  await expect.element(page.getByText(/Auto can no longer verify/).first()).toBeVisible();
+  expect(launch.calls).toHaveLength(1);
+  __setClientSettingsForTests(settings);
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(2));
+  expect(launch.calls[1]?.autoGuard).toEqual(launch.calls[0]?.autoGuard);
+  await expect.element(editor).toHaveTextContent("Build a website");
+  await userEvent.click(
+    document.querySelector<HTMLButtonElement>("[data-chat-provider-model-picker]")!,
+  );
+  await userEvent.click(page.getByPlaceholder("Search models..."));
+  await insertText("gpt-5.4");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(store.getComposerDraft(draftId)?.autoPick).toBeUndefined());
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(launch.calls).toHaveLength(3));
+  expect(launch.calls[2]?.autoGuard).toBeUndefined();
+  expect(launch.calls[2]?.modelSelection.model).toBe("gpt-5.4");
+  await expect.element(editor).toHaveTextContent("Build a website");
 });
 
 it("a new draft does not load its reserved thread before the server lists it", async () => {

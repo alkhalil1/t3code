@@ -618,6 +618,44 @@ it.layer(
   Layer.mergeAll(layerTestNodeServices, ServerSettingsModule.layerTest(), layerTestHttpClient),
 )("ProviderRegistry", (it) => {
   describe("checkCodexProviderStatus", () => {
+    it.effect("keeps cached Codex Max available manually without certifying it for Auto", () =>
+      Effect.gen(function* () {
+        const model = {
+          slug: "native",
+          name: "Native",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                label: "Reasoning",
+                type: "select" as const,
+                options: [{ id: "max", label: "Max" }],
+              },
+            ],
+          },
+        };
+        for (const [nativeUsage, catalogRefreshed] of [
+          [true, true],
+          [false, true],
+          [true, false],
+        ] as const) {
+          const status = yield* checkCodexProviderStatus(defaultCodexSettings, () =>
+            Effect.succeed({
+              ...makeCodexProbeSnapshot({
+                models: [model],
+                nativeUsage,
+                rateLimits: { snapshot: {}, accountId: "team-one", resetCredits: null },
+              }),
+              catalogRefreshed,
+            }),
+          );
+          assert.equal(status.models[0]?.slug, "native");
+          assert.isUndefined(status.verifiedMaxModels);
+          assert.isUndefined(status.verifiedMaxAccount);
+        }
+      }),
+    );
     it.effect("uses the app-server account and model list for provider status", () =>
       Effect.gen(function* () {
         const status = yield* checkCodexProviderStatus(defaultCodexSettings, () =>

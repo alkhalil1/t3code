@@ -1,5 +1,4 @@
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
 import type { ContextMenuSource } from "@t3tools/contracts";
 import { ChevronDownIcon, PinIcon, PlusIcon } from "lucide-react";
@@ -10,8 +9,7 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
-import { useUiStateStore } from "../../uiStateStore";
-import { resolveSidebarFolderDot, resolveThreadLastVisitedAt } from "../Sidebar.logic";
+import { resolveSidebarFolderDot } from "../Sidebar.logic";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -20,15 +18,27 @@ const PROJECT_DRAG_TYPE = "application/x-t3-project-folder";
 
 const FOLDER_DOT_CLASS_NAME = {
   attention: "bg-warning",
+  blocked: "bg-error",
+  connecting: "bg-muted-foreground",
+  reconnecting: "bg-muted-foreground",
+  offline: "bg-muted-foreground",
+  limited: "bg-error",
   failed: "bg-error",
   unread: "bg-success",
+  waiting: "bg-muted-foreground",
   working: "bg-info",
 } as const;
 
 const FOLDER_DOT_LABEL = {
   attention: msg({ context: "project folder status, read after its name" })`, needs you`,
+  blocked: msg({ context: "project folder status, read after its name" })`, goal blocked`,
+  connecting: msg({ context: "project folder status, read after its name" })`, connecting`,
+  reconnecting: msg({ context: "project folder status, read after its name" })`, reconnecting`,
+  offline: msg({ context: "project folder status, read after its name" })`, offline`,
+  limited: msg({ context: "project folder status, read after its name" })`, limited`,
   failed: msg({ context: "project folder status, read after its name" })`, failed`,
   unread: msg({ context: "project folder status, read after its name" })`, done`,
+  waiting: msg({ context: "project folder status, read after its name" })`, waiting`,
   working: msg({ context: "project folder status, read after its name" })`, working`,
 } as const;
 
@@ -72,21 +82,8 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
     folderSection(props.draggedProject) === folderSection(group);
   if (dragOver && !canDrop) setDragOver(false);
   const rowId = sidebarFolderRowId(group.projectKey);
-  const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const hasHiddenThreads = hiddenThreads.length > 0;
-  const dot = hasHiddenThreads
-    ? resolveSidebarFolderDot(
-        hiddenThreads.map((thread) => ({
-          ...thread,
-          lastVisitedAt: resolveThreadLastVisitedAt(
-            thread.lastVisitedAt,
-            localLastVisitedAtById[
-              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))
-            ],
-          ),
-        })),
-      )
-    : null;
+  const dot = hasHiddenThreads ? resolveSidebarFolderDot(hiddenThreads) : null;
   const hasCount = collapsed && hiddenThreads.length > 0;
   return (
     <li

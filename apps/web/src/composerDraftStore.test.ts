@@ -1062,6 +1062,59 @@ describe("composerDraftStore project draft thread mapping", () => {
     expect(draftFor(threadId, TEST_ENVIRONMENT_ID)?.prompt).toBe("keep me");
   });
 
+  it("retains the accepted Auto choice on a failed send without changing sticky or new drafts", () => {
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId(projectRef, draftId, { threadId });
+    const original = store.getDraftSession(draftId)!;
+    const instanceId = ProviderInstanceId.make("codex");
+    const selection = {
+      instanceId,
+      model: "gpt-6.3-astra",
+      options: [{ id: "reasoningEffort", value: "max" }],
+    };
+    const autoPick = {
+      category: "web",
+      instanceId,
+      environmentId: TEST_ENVIRONMENT_ID,
+      evidenceDate: "2026-12-13",
+      fingerprint: "b".repeat(64),
+    } as const;
+    const sticky = store.stickyActiveProvider;
+    store.setModelSelection(draftId, selection, { explicit: true, replaceOptions: true, autoPick });
+    store.setPrompt(draftId, "New website");
+    const hydrated = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(
+        JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+      ),
+      useComposerDraftStore.getInitialState(),
+    );
+    expect(hydrated.draftsByThreadKey[draftId]).toMatchObject({
+      autoPick,
+      modelSelectionExplicit: true,
+      modelSelectionByProvider: { [instanceId]: selection },
+    });
+    markPromotedDraftThreadByRef(scopeThreadRef(TEST_ENVIRONMENT_ID, threadId));
+    store.clearComposerContent(draftId);
+    store.setProjectDraftThreadId(projectRef, otherDraftId, { threadId: otherThreadId });
+    restoreFailedDraftThread(draftId, original, ThreadId.make("retry-auto"));
+    store.applyStickyState(draftId);
+    const retry = store.getComposerDraft(draftId);
+    expect(retry?.autoPick).toEqual(autoPick);
+    expect(retry?.modelSelectionByProvider[instanceId]).toEqual(selection);
+    expect(store.getComposerDraft(otherDraftId)?.autoPick).toBeUndefined();
+    expect(useComposerDraftStore.getState().stickyActiveProvider).toBe(sticky);
+    store.setProviderModelOptions(
+      draftId,
+      CODEX_DRIVER,
+      [{ id: "reasoningEffort", value: "low" }],
+      { instanceId, model: selection.model },
+    );
+    expect(store.getComposerDraft(draftId)?.autoPick).toBeUndefined();
+    store.setModelSelection(draftId, selection, { explicit: true, autoPick });
+    store.setModelSelection(draftId, selection, { explicit: true });
+    expect(store.getComposerDraft(draftId)?.autoPick).toBeUndefined();
+  });
+
   it("restores a failed draft without changing the fresh draft", () => {
     const store = useComposerDraftStore.getState();
     store.setProjectDraftThreadId(projectRef, draftId, { threadId });

@@ -285,6 +285,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             : Duration.zero,
       },
     );
+    const invalidateCapabilities = Ref.set(lastGoodCapabilities, undefined).pipe(
+      Effect.andThen(Cache.invalidateAll(capabilitiesProbeCache)),
+    );
     const capabilitiesCacheKey = yield* makeClaudeCapabilitiesCacheKey(
       effectiveConfig,
       stateDir,
@@ -324,9 +327,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
           ),
           Effect.tap((provider) =>
-            provider.auth.status === "unauthenticated"
-              ? Cache.invalidateAll(capabilitiesProbeCache)
-              : Effect.void,
+            provider.auth.status === "unauthenticated" ? invalidateCapabilities : Effect.void,
           ),
           Effect.map(stampIdentity),
         ),
@@ -351,6 +352,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         "usageOnly",
       ).pipe(Effect.result);
       if (probed._tag === "Failure") {
+        yield* invalidateCapabilities;
         return makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" });
       }
       const capabilities = probed.success;
@@ -373,11 +375,17 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         (workspaceId !== undefined &&
           current?.auth.workspaceId !== undefined &&
           workspaceId !== current.auth.workspaceId);
-      if (switchedAccount) {
-        yield* Ref.set(lastGoodCapabilities, undefined);
-        yield* Cache.invalidateAll(capabilitiesProbeCache);
-      }
+      const invalidateMax =
+        !usesSavedOAuth ||
+        !workspaceId ||
+        !capabilities.email ||
+        capabilities.subscriptionType !== current?.auth.type ||
+        capabilities.apiProvider !== "firstParty" ||
+        !capabilities.tokenSource ||
+        capabilities.tokenSource === "none" ||
+        !!capabilities.settingsBaseUrl;
       if (!capabilities.usage) {
+        yield* invalidateCapabilities;
         return {
           usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
           ...(auth ? { auth } : {}),
@@ -387,12 +395,15 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         response: capabilities.usage,
         checkedAt: capabilities.usageCheckedAt ?? checkedAt,
       });
+      if (switchedAccount || invalidateMax || usageLimits.unavailable)
+        yield* invalidateCapabilities;
       // Reset credits need Claude's sign-in token, which T3 reads only with usage access.
       const resetCredits =
         usesSavedOAuth && !usageLimits.unavailable && version && (yield* usageAccess)
           ? yield* ClaudeResetCredits.readClaudeResetCredits(configDir, version)
           : undefined;
       return {
+        invalidateMax,
         usageLimits: resetCredits ? { ...usageLimits, resetCredits } : usageLimits,
         ...(auth ? { auth } : {}),
       };
@@ -450,10 +461,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       credentialKey: continuationGroupKey,
       binaryPath: effectiveConfig.binaryPath,
       environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
-      onChanged: Cache.invalidateAll(capabilitiesProbeCache).pipe(
-        Effect.andThen(snapshot.refresh),
-        Effect.ignore,
-      ),
+      onChanged: invalidateCapabilities.pipe(Effect.andThen(snapshot.refresh), Effect.ignore),
     });
 
     // Same rules as Codex: serialised on the config directory that holds the

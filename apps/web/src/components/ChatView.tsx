@@ -3544,6 +3544,7 @@ export default function ChatView(props: ChatViewProps) {
     localCheckoutBranchMismatch,
     logicalProjectEnvironments,
     providerInstanceEntries,
+    providerModelPreferences: settings.providerModelPreferences,
     composerRef,
     composerDraftTarget,
     promptRef,
@@ -4375,6 +4376,12 @@ export default function ChatView(props: ChatViewProps) {
                                 onMultipleModelSelectionsChange={setMultipleModelSelectionsStable}
                                 composerRef={composerRef}
                                 composerDraftTarget={composerDraftTarget}
+                                allowAutoModel={
+                                  serverConfig?.environment.capabilities.autoLaunchGuard === true &&
+                                  isLocalDraftThread &&
+                                  !draftThread?.promotedTo &&
+                                  !needsLoadBalancing
+                                }
                                 environmentId={environmentId}
                                 attachmentUploadsCapabilityKnown={attachmentUploadsCapabilityKnown}
                                 supportsAttachmentUploads={supportsAttachmentUploads}

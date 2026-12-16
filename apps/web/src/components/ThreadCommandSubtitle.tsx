@@ -1,4 +1,5 @@
 import type { ProviderDriverKind } from "@t3tools/contracts";
+import { threadBranchColor } from "@t3tools/client-runtime/state/thread-status";
 import { T } from "gt-react";
 import { FolderGit2Icon, FolderIcon, GitBranchIcon } from "lucide-react";
 import { ProjectFavicon, type ProjectFaviconProject } from "./ProjectFavicon";
@@ -21,16 +22,6 @@ export function CommandPaletteMetaDot() {
   return <span className="shrink-0 text-muted-foreground/50">·</span>;
 }
 
-function WorkspaceIcon(props: { variant: ThreadCommandSubtitleVariant; isWorktree: boolean }) {
-  if (props.isWorktree) {
-    return <FolderGit2Icon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />;
-  }
-  if (props.variant === "favicon-branch-harness") {
-    return <GitBranchIcon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />;
-  }
-  return <FolderIcon className={COMMAND_PALETTE_META_ICON_CLASS} aria-hidden />;
-}
-
 export function ThreadCommandSubtitle(props: {
   project: ProjectFaviconProject | null;
   projectTitle: string | null;
@@ -47,6 +38,11 @@ export function ThreadCommandSubtitle(props: {
 }) {
   const variant = props.variant ?? THREAD_COMMAND_SUBTITLE_VARIANT;
   const isWorktree = props.worktreePath != null && props.worktreePath.trim().length > 0;
+  const WorkspaceIcon = isWorktree
+    ? FolderGit2Icon
+    : variant === "favicon-branch-harness"
+      ? GitBranchIcon
+      : FolderIcon;
   const showHarness =
     variant !== "favicon-workspace" && props.driverKind != null && props.providerDisplayName;
 
@@ -83,8 +79,14 @@ export function ThreadCommandSubtitle(props: {
       {branchLabel ? (
         <>
           {projectLabel || environmentLabel ? <CommandPaletteMetaDot /> : null}
-          <WorkspaceIcon variant={variant} isWorktree={isWorktree} />
-          <MiddleTruncate value={branchLabel} className="max-w-max flex-1" />
+          <WorkspaceIcon
+            className="size-3 shrink-0"
+            aria-hidden
+            style={{ color: threadBranchColor(branchLabel) }}
+          />
+          <span className="inline-flex min-w-0 max-w-max flex-1 text-secondary-label">
+            <MiddleTruncate value={branchLabel} />
+          </span>
         </>
       ) : null}
 

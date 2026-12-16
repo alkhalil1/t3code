@@ -122,8 +122,13 @@ const make = Effect.gen(function* () {
       const ordinals = forkInheritedRunOrdinals(source.runs, forkCreatedAt);
       const forkOrdinal = ordinals.get(runId);
       if (forkOrdinal === undefined) return undefined;
+      const withheld = new Set(
+        source.runs
+          .filter((run) => run.autoGuard && run.status !== "completed")
+          .map((run) => run.userMessageId),
+      );
       const messages = source.messages.filter((message) => {
-        if (message.streaming) return false;
+        if (message.streaming || withheld.has(message.id)) return false;
         if (message.runId === null) return source.thread.historyOrigin === "v1_import";
         return (ordinals.get(message.runId) ?? Infinity) <= forkOrdinal;
       });
@@ -164,7 +169,7 @@ const make = Effect.gen(function* () {
     const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,
-        ["messages"],
+        ["messages", "runs"],
         input.kind.type === "initial"
           ? { messageIds: [input.kind.messageId] }
           : { messageRoles: ["user", "assistant"] },
@@ -173,6 +178,15 @@ const make = Effect.gen(function* () {
         return { status: "stale" as const };
       }
 
+      const withheld = new Set(
+        projection.runs
+          .filter(
+            (run) => run.autoGuard && (input.kind.type === "initial" || run.status !== "completed"),
+          )
+          .map((run) => run.userMessageId),
+      );
+      if (input.kind.type === "initial" && withheld.has(input.kind.messageId))
+        return { status: "unchanged" as const };
       const project = yield* projects.get(projection.thread.projectId);
       if (Option.isNone(project)) {
         return { status: "failed" as const, message: "This thread's project no longer exists." };
@@ -196,7 +210,7 @@ const make = Effect.gen(function* () {
               };
       } else {
         context = formatThreadTitleContext(
-          projection.messages.filter((message) => !message.streaming),
+          projection.messages.filter((message) => !message.streaming && !withheld.has(message.id)),
         );
       }
       // A deleted source should not cost the fork its title.

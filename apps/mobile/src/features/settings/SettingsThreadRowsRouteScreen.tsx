@@ -9,6 +9,7 @@ import { SettingsRow } from "./components/SettingsRow";
 import { useAtomValue } from "@effect/atom-react";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import {
+  CLEAN_SIDEBAR_ROW_LAYOUT,
   MOBILE_DEFAULT_STORED_LAYOUT,
   SIDEBAR_ROW_ITEMS,
   findSidebarRowToken,
@@ -59,6 +60,7 @@ import {
 import { resolveThreadProviderInstance } from "../threads/thread-provider-instance";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { ThreadRowLayoutLanes } from "./ThreadRowLayoutLanes";
 
 const SAMPLE_ENVIRONMENT_ID = EnvironmentId.make("thread-rows-sample");
@@ -124,6 +126,7 @@ function useSampleChipContent(): ThreadRowItemContent {
     timeLabel: relativeTime(new Date(SAMPLE_NOW - 3 * HOUR).toISOString(), SAMPLE_NOW, m),
     metrics,
     tone: {
+      foreground: "text-foreground",
       text: "text-foreground-tertiary",
       icon: "accent-foreground-tertiary",
       mutedIcon: "accent-foreground-muted",
@@ -275,7 +278,9 @@ export function SettingsThreadRowsRouteScreen() {
     MOBILE_DEFAULT_STORED_LAYOUT,
   );
   // The thread list does not track terminals, so the preview leaves them out as the list does.
-  const rowLayout = withoutSidebarRowItem(layout, "terminals");
+  const clean =
+    AsyncResult.isSuccess(preferences) && preferences.value.cleanSidebarEnabled === true;
+  const rowLayout = clean ? CLEAN_SIDEBAR_ROW_LAYOUT : withoutSidebarRowItem(layout, "terminals");
   // Each edit reads the newest saved layout, so quick changes never undo one another.
   const edit = (change: (current: SidebarRowLayout) => SidebarRowLayout) => {
     void save({
@@ -306,6 +311,15 @@ export function SettingsThreadRowsRouteScreen() {
         contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
         scrollEnabled={!dragging}
       >
+        <SettingsSection>
+          <SettingsSwitchRow
+            label={gt`Clean sidebar`}
+            subtitle={gt`Show compact rows with the title and status above the branch and provider. Turn off to restore your saved rows and project folders.`}
+            value={clean}
+            disabled={!ready}
+            onValueChange={(value) => void save({ cleanSidebarEnabled: value })}
+          />
+        </SettingsSection>
         <View className="gap-2">
           <View className="flex-row items-center justify-between gap-2 px-2">
             <Text textRole="footnote" className="font-t3-medium text-foreground-muted">
@@ -431,6 +445,11 @@ export function SettingsThreadRowsRouteScreen() {
             </ScrollView>
           </SettingsSection>
         </View>
+        {clean ? (
+          <Text textRole="footnote" className="px-2 text-foreground-muted">
+            {gt`Changes to your custom rows appear when you turn off Clean sidebar.`}
+          </Text>
+        ) : null}
         <SettingsSection
           title={gt({ context: "arrangement of items in a thread row" })`Layout`}
           trailing={

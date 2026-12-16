@@ -9,6 +9,7 @@ import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCi
 import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  resolveProjectProviderInstanceEnabled,
   findProviderHandoffAtRewindBoundary,
   latestProviderTurnForAttempt,
   type CheckpointId,
@@ -94,6 +95,7 @@ import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
+import { approvedAutoProvider, ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import {
   ContextHandoffBackgroundWorkError,
@@ -458,6 +460,7 @@ export const layer: Layer.Layer<
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
   | ProviderAuthService.ProviderAuthService
   | ProjectionStore.ProjectionStoreV2
+  | ProviderAdapterRegistryV2
   | ProviderSessionManager.ProviderSessionManagerV2
   | RunExecutionService.RunExecutionServiceV2
   | RuntimePolicy.RuntimePolicyV2
@@ -477,6 +480,7 @@ export const layer: Layer.Layer<
     const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const adapters = yield* ProviderAdapterRegistryV2;
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
@@ -1512,6 +1516,45 @@ export const layer: Layer.Layer<
         brokenNativeThread &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      const guardedRun = run.autoGuard ? run : resumeSource?.autoGuard ? resumeSource : undefined;
+      const providerAppThread = guardedRun
+        ? { ...projection.thread, title: "New thread" }
+        : projection.thread;
+      const projectId = projection.thread.projectId;
+      const approval = guardedRun
+        ? serverSettings.getSettings.pipe(
+            Effect.flatMap((settings) =>
+              resolveProjectProviderInstanceEnabled(
+                settings,
+                projectId,
+                guardedRun.providerInstanceId,
+              )
+                ? approvedAutoProvider(adapters, guardedRun, resolvedRuntimePolicy.runtimeMode)
+                : Effect.undefined,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+      const refuseAuto = () =>
+        settleStartFailure({
+          signal: "auto-launch-refused",
+          title: "Auto selection unavailable",
+          error: new Error(
+            "The approved account, model or Max effort could not be verified. Choose a model manually.",
+          ),
+        });
+      const approved = approval ? yield* approval : undefined;
+      if (
+        approval &&
+        (!approved ||
+          !resolvedRuntimePolicy.cwd ||
+          (guardedRun && !modelSelectionsEqual(guardedRun.modelSelection, run.modelSelection)) ||
+          approved.driver !== providerThread.driver ||
+          providerThread.providerInstanceId !== approved.instanceId ||
+          providerMessage.attachments.length ||
+          providerMessage.text.trimStart().startsWith("/"))
+      )
+        return yield* refuseAuto();
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           threadId: projection.thread.id,
@@ -1552,6 +1595,14 @@ export const layer: Layer.Layer<
         return;
       }
       const session = sessionResult.success;
+      if (
+        approved &&
+        (!session.checksAutoLaunch ||
+          session.driver !== approved.driver ||
+          session.instanceId !== approved.instanceId ||
+          session.providerSessionId !== providerSessionId)
+      )
+        return yield* refuseAuto();
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.
@@ -2014,6 +2065,7 @@ export const layer: Layer.Layer<
         const missedRuns = projection.runs.filter(
           (source) =>
             source.ordinal < run.ordinal &&
+            !source.autoGuard &&
             source.providerThreadId === providerThread.id &&
             (source.status === "failed" ||
               source.status === "interrupted" ||
@@ -2391,7 +2443,7 @@ export const layer: Layer.Layer<
           const loaded = yield* loadFromProvider(
             session.ensureThread({
               threadId: projection.thread.id,
-              title: projection.thread.title,
+              title: providerAppThread.title,
               modelSelection: run.modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
@@ -2480,7 +2532,7 @@ export const layer: Layer.Layer<
           return yield* loadFromProvider(
             session.ensureThread({
               threadId: projection.thread.id,
-              title: projection.thread.title,
+              title: providerAppThread.title,
               modelSelection: run.modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
@@ -2737,7 +2789,7 @@ export const layer: Layer.Layer<
         const replacement = yield* loadFromProvider(
           session.ensureThread({
             threadId: projection.thread.id,
-            title: projection.thread.title,
+            title: providerAppThread.title,
             modelSelection: run.modelSelection,
             runtimePolicy: resolvedRuntimePolicy,
             providerSessionId,
@@ -3274,7 +3326,7 @@ export const layer: Layer.Layer<
           });
           const replacement = yield* session.ensureThread({
             threadId: projection.thread.id,
-            title: projection.thread.title,
+            title: providerAppThread.title,
             modelSelection: run.modelSelection,
             runtimePolicy: resolvedRuntimePolicy,
             providerSessionId,
@@ -3366,9 +3418,10 @@ export const layer: Layer.Layer<
         : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
-        appThread: projection.thread,
+        appThread: providerAppThread,
         providerSessionId,
         session: deliverySession,
+        ...(approval ? { approvedAutoProvider: approval } : {}),
         run: runningRun,
         rootNode: runningRootNode,
         checkpointScope,

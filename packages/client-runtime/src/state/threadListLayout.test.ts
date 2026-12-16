@@ -2,6 +2,7 @@ import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts"
 import { describe, expect, it } from "vite-plus/test";
 
 import { previewThreads } from "../threadRowPreviewThreads.ts";
+import { listedThreadGroups } from "./threadGroups.ts";
 // Import through the same entry as the apps so threadList.ts initializes before threadListLayout.ts.
 import {
   buildThreadListItems,
@@ -9,8 +10,23 @@ import {
   changeThreadSwipe,
   DEFAULT_THREAD_SWIPES,
   partitionThreadList,
+  resolveProjectFolderDot,
   resolveThreadSwipeButtons,
 } from "./threadList.ts";
+
+it("keeps settled rule destinations without reopening manual menus or archived groups", () => {
+  const group = { id: "design", name: "Design" };
+  const members = [
+    { group, archivedAt: null, settledOverride: "settled" },
+    {
+      group: { id: "old", name: "Old" },
+      archivedAt: "2026-12-10T12:00:00Z",
+      settledOverride: null,
+    },
+  ] as const;
+  expect(listedThreadGroups(members)).toEqual([]);
+  expect(listedThreadGroups(members, { includeSettled: true })).toEqual([group]);
+});
 
 const NOW = "2026-06-02T00:00:00.000Z";
 const [pinned, active, working, settledOpen, settledOther] = previewThreads({
@@ -19,6 +35,30 @@ const [pinned, active, working, settledOpen, settledOther] = previewThreads({
   now: Date.parse(NOW),
   random: null,
 }).map((sample) => ({ ...sample.thread, pinnedAt: null, settledOverride: null }));
+
+it("keeps user actions visible above blocked goals and running siblings in a collapsed group", () => {
+  const idle = {
+    runtime: null,
+    latestRun: null,
+    hasPendingApprovals: false,
+    hasPendingUserInput: false,
+  };
+  const blocked = { ...idle, goal: { status: "blocked" as const } };
+  const action = {
+    ...idle,
+    hasPendingUserInput: true,
+    pendingBackgroundTasks: [
+      { kind: "command" as const, taskId: "login", needsUserAction: true as const },
+    ],
+  };
+  const running = { ...idle, remoteWorking: true };
+  expect(resolveProjectFolderDot([running, blocked])).toBe("blocked");
+  expect(resolveProjectFolderDot([{ ...idle, goal: { status: "budget_limited" } }])).toBe(
+    "limited",
+  );
+  expect(resolveProjectFolderDot([running, blocked, action])).toBe("attention");
+  expect(resolveProjectFolderDot([action, blocked, running])).toBe("attention");
+});
 
 it("keeps flat project-folder rows in send order when threads share a hidden group", () => {
   const group = { id: "group-a", name: "Alpha" };

@@ -86,6 +86,16 @@ describe("RPC authorization scopes", () => {
     }
   });
 
+  it("keeps group reads, guarded launches and rule writes under their existing scopes", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.getThreadGroups)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.launchThread)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(WS_METHODS.serverUpdateSettings)).toBe(AuthSettingsWriteScope);
+  });
+
   it("still lets readers load settings the way installed Swift clients ask", () => {
     expect(requiredScopeForRpcMethod("server.getSettings")).toBe(AuthOrchestrationReadScope);
   });
@@ -447,6 +457,35 @@ describe("settings mutation authorization", () => {
     operation: "remove" as const,
     instanceId: ProviderInstanceId.make("codex_work"),
   };
+
+  it.effect("requires settings write for rule preconditions even on a mixed mutation", () =>
+    Effect.gen(function* () {
+      const patch = { threadOrganizationRules: [{ groupId: "guides", phrases: ["guide"] }] };
+      let handled = 0;
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.serverUpdateSettings, () =>
+              Effect.sync(() => {
+                handled++;
+                return DEFAULT_SERVER_SETTINGS;
+              }),
+            ),
+            RpcAuthorization.layer([AuthProvidersManageScope, AuthOrchestrationReadScope]),
+          ),
+        ),
+      );
+      for (const extra of [{}, { providerInstanceMutation }]) {
+        const result = yield* client[WS_METHODS.serverUpdateSettings]({
+          patch,
+          expectedThreadOrganizationRules: [],
+          ...extra,
+        }).pipe(Effect.flip);
+        expect(result).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
+      }
+      expect(handled).toBe(0);
+    }),
+  );
 
   it.effect("allows provider-only mutations while denying mixed settings without their grant", () =>
     Effect.gen(function* () {

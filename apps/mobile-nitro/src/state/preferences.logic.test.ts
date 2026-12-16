@@ -12,6 +12,7 @@ describe("decodePreferences", () => {
   it("defaults a missing or unreadable file", () => {
     expect(DEFAULT_PREFERENCES.streamingHapticsEnabled).toBe(false);
     expect(DEFAULT_PREFERENCES.resizeImageAttachments).toBe(true);
+    expect(decodePreferences(JSON.stringify({})).cleanSidebarEnabled).toBe(false);
     expect(decodePreferences(undefined)).toEqual(DEFAULT_PREFERENCES);
     expect(decodePreferences(JSON.stringify({})).streamingHapticsEnabled).toBe(false);
     expect(decodePreferences("{not json")).toEqual(DEFAULT_PREFERENCES);
@@ -23,6 +24,7 @@ describe("decodePreferences", () => {
       decodePreferences(
         JSON.stringify({
           theme: "dark",
+          cleanSidebarEnabled: "true",
           followUpBehavior: "later",
           projectGroupingMode: "separate",
           toolCallVisibility: "zen",
@@ -103,6 +105,7 @@ describe("decodePreferences", () => {
       ],
       workingShelfEnabled: false,
       boringSidebarEnabled: true,
+      cleanSidebarEnabled: true,
       labsWarningAccepted: true,
       useLastProjectForNewThreads: false,
       lastThreadProject: { environmentId: "env-1", projectId: "proj-1" },

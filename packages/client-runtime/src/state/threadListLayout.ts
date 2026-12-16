@@ -61,7 +61,10 @@ import {
   hasUnseenCompletion,
   resolveThreadListRowStatus,
   resolveThreadListStatus,
-  type ThreadListRowStatusInput,
+  resolveThreadRowSignal,
+  threadSignalRank,
+  type ThreadRowSignal,
+  type ThreadRowSignalInput,
   type ThreadListStatus,
 } from "./threadStatus.ts";
 
@@ -495,7 +498,17 @@ export function getThreadListOrderedSection(input: {
 }
 
 export type ThreadListVariant = "card" | "slim" | "folder";
-export type ProjectFolderDot = "attention" | "failed" | "unread" | "working";
+export type ProjectFolderDot =
+  | "attention"
+  | "blocked"
+  | "connecting"
+  | "reconnecting"
+  | "offline"
+  | "limited"
+  | "failed"
+  | "unread"
+  | "waiting"
+  | "working";
 
 export const PROJECT_FOLDER_PREVIEW_COUNT = 6;
 
@@ -520,27 +533,35 @@ export interface ThreadListProjectFolder {
 }
 
 export function resolveProjectFolderDot(
-  threads: ReadonlyArray<ThreadListRowStatusInput>,
+  threads: ReadonlyArray<ThreadRowSignalInput>,
 ): ProjectFolderDot | null {
-  let hasFailed = false;
-  let hasUnread = false;
-  let hasWorking = false;
+  let highest: ThreadRowSignal = "ready";
   for (const thread of threads) {
-    const status = resolveThreadListRowStatus(thread);
-    if (
-      status === "input" ||
-      status === "action" ||
-      status === "approval" ||
-      status === "request" ||
-      status === "limited"
-    )
-      return "attention";
-    if (status === "failed") hasFailed = true;
-    else if (status === "ready" && hasUnseenCompletion(thread)) hasUnread = true;
-    else if (status === "working" || status === "preparing" || status === "waiting")
-      hasWorking = true;
+    const signal = resolveThreadRowSignal(thread);
+    if (threadSignalRank(signal) < threadSignalRank(highest)) highest = signal;
   }
-  return hasFailed ? "failed" : hasWorking ? "working" : hasUnread ? "unread" : null;
+  switch (highest) {
+    case "input":
+    case "approval":
+    case "action":
+    case "request":
+      return "attention";
+    case "blocked":
+    case "connecting":
+    case "reconnecting":
+    case "offline":
+    case "failed":
+    case "limited":
+    case "waiting":
+      return highest;
+    case "preparing":
+    case "working":
+      return "working";
+    case "done":
+      return "unread";
+    default:
+      return null;
+  }
 }
 
 /** Group active threads into boring-mode project folders and slice each folder's preview. */
@@ -978,12 +999,7 @@ function resolveThreadListItemTimeLabel(
 ): string {
   const { thread, variant, snoozed } = item;
   if (showSnoozeWakeLabel) return "";
-  if (
-    variant !== "slim" &&
-    (resolveThreadListRowStatus(thread) !== "ready" ||
-      item.wokeAt !== null ||
-      hasUnseenCompletion(thread))
-  )
+  if (variant !== "slim" && (resolveThreadRowSignal(thread) !== "ready" || item.wokeAt !== null))
     return "";
   const settledTimestamp =
     variant === "slim" && !snoozed ? resolveSettledThreadTimestamp(thread) : null;

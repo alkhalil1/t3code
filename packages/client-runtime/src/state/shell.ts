@@ -75,6 +75,7 @@ export interface EnvironmentShellState {
   };
   /** Sequences of the thread removals applied since the latest authoritative snapshot. */
   readonly removedAt: ReadonlyMap<ThreadId, number>;
+  readonly groupDirectoryRevision?: number;
 }
 
 /** The event sequence an environment's shell has applied through; undefined before its snapshot. */
@@ -549,14 +550,18 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         const appliedSequence = applied.snapshot.snapshotSequence;
         let sequence = next.snapshot.value.snapshotSequence;
         let removedAt: Map<ThreadId, number> | undefined;
+        let groupsChanged = false;
         for (const delta of deltas) {
           if (delta.sequence <= sequence || delta.sequence > appliedSequence) continue;
           switch (delta.kind) {
             case "thread.removed":
+              groupsChanged = true;
               removedAt ??= new Map(next.removedAt);
               removedAt.set(delta.threadId, delta.sequence);
               break;
             case "thread.updated":
+              // A full replacement can drop the last group member without a removal event.
+              groupsChanged = true;
               // Replayed catch-up deltas may predate a backward host clock correction.
               if (!waiting) {
                 observeServerTime(
@@ -567,6 +572,8 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
               }
               break;
             case "thread.patched":
+              if (delta.patch.group !== undefined || delta.location !== "active")
+                groupsChanged = true;
               if (!waiting && delta.patch.updatedAt !== undefined) {
                 observeServerTime(
                   environmentId,
@@ -587,6 +594,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         next = {
           ...next,
           removedAt: removedAt ?? next.removedAt,
+          ...(groupsChanged
+            ? { groupDirectoryRevision: (next.groupDirectoryRevision ?? 0) + 1 }
+            : {}),
           snapshot: Option.some(applied.snapshot),
           status: waiting ? "synchronizing" : "live",
           error: Option.none(),
@@ -699,6 +709,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         error: Option.none(),
         generation,
         removedAt: authoritative ? EMPTY_REMOVALS : next.removedAt,
+        ...(authoritative
+          ? { groupDirectoryRevision: (next.groupDirectoryRevision ?? 0) + 1 }
+          : {}),
       };
     }
     flushDeltas();

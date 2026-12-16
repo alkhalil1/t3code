@@ -220,6 +220,7 @@ interface StartThreadBootstrap {
 }
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
+  readonly autoGuard?: import("@t3tools/contracts").AutoLaunchGuard;
   readonly manualContinuationOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
@@ -933,6 +934,7 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
                 : { branch: bootstrap.branch }),
             };
     const launch = request(ORCHESTRATION_V2_WS_METHODS.launchThread, {
+      ...(input.autoGuard ? { autoGuard: input.autoGuard } : {}),
       commandId,
       creationSource: input.creationSource ?? "web",
       threadId: input.threadId,

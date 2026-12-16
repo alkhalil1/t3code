@@ -699,6 +699,7 @@ export const RunExecutionServiceV2Error = Schema.Union([
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
 export interface RunExecutionServiceV2StartRootRunInput {
+  readonly approvedAutoProvider?: ProviderAdapter.ProviderAdapterTurnInput["approvedAutoProvider"];
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
   readonly providerSessionId: ProviderSessionId;
@@ -2581,6 +2582,9 @@ export const layer: Layer.Layer<
         if (prepared === null) return;
         const { providerEventFiber, appContext, shouldStart } = prepared;
         const turnInput = {
+          ...(input.approvedAutoProvider
+            ? { approvedAutoProvider: input.approvedAutoProvider }
+            : {}),
           appThread: input.appThread,
           threadId: input.run.threadId,
           runId: input.run.id,

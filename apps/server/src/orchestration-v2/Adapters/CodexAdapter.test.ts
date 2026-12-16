@@ -854,6 +854,94 @@ describe("CodexAdapter session lifecycle & initialize", () => {
     return Predicate.isTagged(error, "CodexAppServerUnresponsiveError");
   };
 
+  it.effect.each([
+    "max",
+    "lower",
+    "missing",
+    "account",
+    "workspace",
+    "model",
+    "route",
+    "cwd",
+    "expired",
+    "quota",
+  ] as const)("checks the actual Auto destination before turn/start (%s)", (scenario) =>
+    Effect.gen(function* () {
+      const modelSelection = {
+        ...CODEX_TEST_MODEL_SELECTION,
+        options: [{ id: "reasoningEffort", value: "max" }],
+      };
+      const { harness, controller } = yield* openCodexHarness({
+        ensureThread: false,
+        client: {
+          onRequest: (method, _params, _ctrl, fallback) => {
+            if (method === "thread/start")
+              return fallback().pipe(
+                Effect.map((response) => ({
+                  ...(response as object),
+                  reasoningEffort:
+                    scenario === "lower" ? "high" : scenario === "missing" ? null : "max",
+                  ...(scenario === "model" ? { model: "fallback" } : {}),
+                  ...(scenario === "cwd" ? { cwd: "/another" } : {}),
+                })),
+              );
+            if (method === "account/read")
+              return Effect.succeed({
+                requiresOpenaiAuth: true,
+                account: {
+                  type: "chatgpt",
+                  email: scenario === "account" ? "changed@example.invalid" : "a@example.invalid",
+                  planType: "pro",
+                },
+              });
+            if (method === "account/rateLimits/read")
+              return Effect.succeed({
+                accountId: scenario === "workspace" ? "two" : "one",
+                rateLimits: {
+                  primary: {
+                    usedPercent: scenario === "quota" ? 100 : 10,
+                    windowDurationMins: 300,
+                  },
+                },
+              });
+            if (scenario === "route" && method === "config/read")
+              return Effect.succeed({ config: { model_provider: "gateway" }, origins: {} });
+            return fallback();
+          },
+        },
+      });
+      const thread = yield* harness.ensureThread({
+        modelSelection,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
+      const result = yield* thread
+        .startTurn("Work", {
+          approvedAutoProvider: Effect.succeed(
+            scenario === "expired"
+              ? undefined
+              : {
+                  driver: CodexAdapter.CODEX_DRIVER_KIND,
+                  instanceId: modelSelection.instanceId,
+                  model: modelSelection.model,
+                  auth: {
+                    status: "authenticated",
+                    type: "chatgpt",
+                    email: "a@example.invalid",
+                    workspaceId: "one",
+                  },
+                },
+          ),
+        })
+        .pipe(Effect.exit);
+      assert.equal(Exit.isSuccess(result), scenario === "max");
+      assert.isFalse(controller.requests().some((request) => request.method === "thread/name/set"));
+      assert.lengthOf(
+        controller.requests().filter((r) => r.method === "turn/start"),
+        scenario === "max" ? 1 : 0,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   // regression: #24300 a wedged shared app-server left thread/start pending and stayed ready
   it.effect("fails and retires a shared app-server that never answers thread/start", () =>
     Effect.gen(function* () {

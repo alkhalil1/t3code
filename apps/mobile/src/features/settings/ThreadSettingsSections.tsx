@@ -109,13 +109,16 @@ export function SettingsLabsRouteScreen() {
               icon="folder"
               label={gt`Boring sidebar (group by project)`}
               value={boringSidebarEnabled}
+              disabled={preferences.value.cleanSidebarEnabled === true}
               onValueChange={(value) => {
                 void savePreferences({ boringSidebarEnabled: value });
               }}
             />
           </SettingsSection>
           <Text className="px-2 text-sm text-foreground-muted">
-            {gt`Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.`}
+            {preferences.value.cleanSidebarEnabled
+              ? gt`Turn off Clean sidebar in Thread rows to use project folders.`
+              : gt`Group sidebar threads into project folders. Pinned threads stay on top, and Snoozed and Settled stay below the folders.`}
           </Text>
         </View>
         <MachineBetaSection

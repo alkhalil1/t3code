@@ -12,6 +12,7 @@ import {
   ThreadId,
   TurnItemId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -421,7 +422,7 @@ function clearThread(
 
 /** Portable fork history of a source forked from an ancestor, through its last run. */
 const readClearFork = Effect.fn(function* (
-  sourceRuns: ReadonlyArray<ReturnType<typeof clearRun>>,
+  sourceRuns: ReadonlyArray<OrchestrationV2Run>,
   sourceItems: ReadonlyArray<OrchestrationV2TurnItem>,
 ) {
   const sourceThread = clearThread(clearSourceId, {
@@ -466,6 +467,49 @@ const readClearFork = Effect.fn(function* (
   );
   return items.map((item) => (item.type === "user_message" ? item.text : ""));
 });
+
+it.effect("excludes a refused Auto prompt from both portable forks and provider switches", () =>
+  Effect.gen(function* () {
+    const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+    const autoGuard = { fingerprint: "0".repeat(64), expiresAt: 1 };
+    const refused = {
+      ...clearRun(RunId.make("run:refused"), clearSourceId, 1),
+      autoGuard,
+      status: "failed" as const,
+    };
+    const delivered = { ...clearRun(RunId.make("run:delivered"), clearSourceId, 2), autoGuard };
+    const runs = [refused, delivered];
+    const items = [
+      clearUserItem("refused", clearSourceId, refused.id, "Withheld prompt", 1),
+      clearUserItem("delivered", clearSourceId, delivered.id, "Delivered prompt", 2),
+    ];
+    const fork = yield* readClearFork(runs, items);
+    assert.include(fork, "Delivered prompt");
+    assert.notInclude(fork, "Withheld prompt");
+    for (const strategy of ["full_thread_summary", "delta_since_target_last_seen"] as const) {
+      const handoff = yield* service.prepareProviderHandoff({
+        threadId: clearSourceId,
+        targetRunId: RunId.make("run:handoff"),
+        transferId: null,
+        fromProviderThreadIds: runs.map((run) => run.providerThreadId),
+        toProviderThreadId: ProviderThreadId.make("provider-thread:target"),
+        fromProviderInstanceId: delivered.providerInstanceId,
+        toProviderInstanceId: ProviderInstanceId.make("claude"),
+        coveredRunOrdinals: { from: 1, to: 2 },
+        createdAt: clearNow,
+        strategy,
+        runs,
+        items,
+      });
+      assert.include(handoff.summaryText, "Delivered prompt");
+      assert.notInclude(handoff.summaryText, "Withheld prompt");
+      assert.deepEqual(
+        handoff.history?.messages.map((message) => message.text),
+        ["Delivered prompt"],
+      );
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect("portable fork history stops at /clear (freshContext) and drops ancestor history", () =>
   Effect.gen(function* () {

@@ -10,6 +10,7 @@ import type { ThreadListProvider } from "@t3tools/client-runtime/state/thread-li
 import { resolveThreadProviderInstance } from "@t3tools/client-runtime/state/thread-provider-instance";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
 import {
+  CLEAN_SIDEBAR_ROW_LAYOUT,
   findSidebarRowToken,
   insertSidebarRowSpacer,
   isDefaultSidebarRowLayout,
@@ -47,7 +48,7 @@ import { MenuOverlay, type MenuItem } from "../../ui/MenuButton.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { threadCardLines } from "../home/ThreadListRow.tsx";
-import { SettingsPage } from "./controls.tsx";
+import { Note, SettingsPage, ToggleRow } from "./controls.tsx";
 
 const SAMPLE_ENVIRONMENT_ID = EnvironmentId.make("thread-rows-sample");
 const FALLBACK_PROVIDER_INSTANCE_ID = ProviderInstanceId.make("codex");
@@ -206,6 +207,7 @@ export function ThreadRowsScreen() {
   ] as const;
   const layout = resolveSidebarRowLayout(preferences.threadRowLayout, MOBILE_DEFAULT_STORED_LAYOUT);
   const rowLayout = withoutSidebarRowItem(layout, "terminals");
+  const previewLayout = preferences.cleanSidebarEnabled ? CLEAN_SIDEBAR_ROW_LAYOUT : rowLayout;
   const isDefault = isDefaultSidebarRowLayout(layout, MOBILE_DEFAULT_STORED_LAYOUT);
   const sameHeight = layout.keepLines.length > 0;
 
@@ -319,7 +321,7 @@ export function ThreadRowsScreen() {
     return items;
   };
 
-  const handleChipAction = (line: SidebarRowLine, token: SidebarRowToken, actionId: string) => {
+  const handleChipAction = (token: SidebarRowToken, actionId: string) => {
     if (actionId.startsWith("form:")) {
       const form = actionId.slice(5) as SidebarRowItemForm;
       edit((current) => setSidebarRowTokenForm(current, token.key, form));
@@ -344,6 +346,18 @@ export function ThreadRowsScreen() {
 
   return (
     <SettingsPage>
+      <GroupedSection>
+        <ToggleRow
+          title={m(msg("Clean sidebar"))}
+          description={m(
+            msg(
+              "Show compact rows with the title and status above the branch and provider. Turn off to restore your saved rows and project folders.",
+            ),
+          )}
+          value={preferences.cleanSidebarEnabled}
+          onChange={(value) => void savePreferences({ cleanSidebarEnabled: value })}
+        />
+      </GroupedSection>
       <View layout={{ gap: 8 }}>
         <View
           layout={{
@@ -441,7 +455,7 @@ export function ThreadRowsScreen() {
                       searchMatch: undefined,
                       searchQuery: "",
                       titleQuery: "",
-                      rowLayout,
+                      rowLayout: previewLayout,
                       selected,
                     },
                   },
@@ -453,6 +467,9 @@ export function ThreadRowsScreen() {
           })}
         </GroupedSection>
       </View>
+      {preferences.cleanSidebarEnabled ? (
+        <Note>{m(msg("Changes to your custom rows appear when you turn off Clean sidebar."))}</Note>
+      ) : null}
       <GroupedSection
         title={m(msg("Layout"))}
         footer={m(msg("Tap any item to move it between lines, reorder it, or change its style."))}
@@ -526,7 +543,7 @@ export function ThreadRowsScreen() {
                       <Icon name="chevron.up.chevron.down" size={10} color={theme.tertiary} />
                       <MenuOverlay
                         items={chipMenuItems(line, token, tokens)}
-                        onSelect={(id) => handleChipAction(line, token, id)}
+                        onSelect={(id) => handleChipAction(token, id)}
                       />
                     </View>
                   ))

@@ -1,3 +1,4 @@
+import { exhaustedUsageWindow } from "@t3tools/shared/usageLimits";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import {
   recordCodexSteers,
@@ -35,11 +36,13 @@ import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts"
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
+  codexRoutesSpendNativeQuota,
   codexDefaultReasoningEffortOverride,
   resolveCodexAppServerArgs,
 } from "../../provider/CodexProvider.ts";
 import {
   codexRateLimitsToUpdate,
+  codexRateLimitsToLimits,
   mergeCodexRateLimits,
   codexMessageResetAt,
   codexTimeZone,
@@ -2748,7 +2751,12 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         // fails every turn once one names a stdio MCP server the config no longer defines.
         const loadedConfig = new Map<
           string,
-          { servers: ReadonlySet<string>; backgroundCompaction: boolean; hasT3Mcp: boolean }
+          {
+            servers: ReadonlySet<string>;
+            backgroundCompaction: boolean;
+            hasT3Mcp: boolean;
+            maxLoad?: { model: string; cwd: string };
+          }
         >();
         // Codex answers thread/archive for an archived thread with "no rollout found".
         const archivedThreads = new Set<string>();
@@ -2757,6 +2765,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           names: CodexMcpServerNames,
           backgroundCompaction: boolean,
           hasT3Mcp: boolean,
+          started?: CodexSchema.V2ThreadStartResponse,
         ) => {
           const previous = loadedConfig.get(id);
           loadedConfig.set(id, {
@@ -2764,6 +2773,11 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             // An in-place resume cannot change async compaction.
             backgroundCompaction: previous?.backgroundCompaction ?? backgroundCompaction,
             hasT3Mcp: previous?.hasT3Mcp ?? hasT3Mcp,
+            ...(started?.modelProvider === "openai" &&
+            started.reasoningEffort === "max" &&
+            started.thread.cwd === started.cwd
+              ? { maxLoad: { model: started.model, cwd: started.cwd } }
+              : {}),
           });
         };
         /** Codex acceptForSession covers only the exact command or patch, not future commands. */
@@ -6082,7 +6096,16 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         );
 
         yield* client.handleServerNotification("thread/settings/updated", (payload) =>
-          Effect.sync(() => reroutedThreads.delete(payload.threadId)).pipe(
+          Effect.sync(() => {
+            reroutedThreads.delete(payload.threadId);
+            const loaded = loadedConfig.get(payload.threadId);
+            if (
+              loaded?.maxLoad &&
+              (loaded.maxLoad.model !== payload.threadSettings.model ||
+                payload.threadSettings.effort !== "max")
+            )
+              delete loaded.maxLoad;
+          }).pipe(
             Effect.andThen(
               updateSubagentSelection(
                 payload.threadId,
@@ -6097,6 +6120,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           Effect.sync(() => {
             reroutedTurnModels.set(payload.turnId, payload.toModel);
             reroutedThreads.add(payload.threadId);
+            const loaded = loadedConfig.get(payload.threadId);
+            if (loaded) delete loaded.maxLoad;
           }).pipe(Effect.andThen(updateSubagentSelection(payload.threadId, payload.toModel))),
         );
 
@@ -9122,6 +9147,79 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           (effect, threadId) => withRetryDeadline(effect, threadId),
         );
 
+        // A machine catalog cannot attest to a worktree's route or what thread/start loaded.
+        const verifyAutoTurn = Effect.fn("CodexAdapter.verifyAutoTurn")(function* (
+          threadId: string,
+          turn: ProviderAdapter.ProviderAdapterTurnInput,
+          params: CodexTurnStartParams,
+        ) {
+          if (!turn.approvedAutoProvider) return;
+          const refused = toProtocolError(
+            "Could not verify the approved Codex account, model and Max effort in this workspace. Choose a model manually.",
+          );
+          const cwd = turn.runtimePolicy.cwd;
+          if (
+            !cwd ||
+            params.cwd !== cwd ||
+            params.effort !== "max" ||
+            params.collaborationMode?.settings.reasoning_effort !== "max" ||
+            params.collaborationMode.settings.model !== params.model ||
+            adapterOptions.resolveRuntime ||
+            loadedConfig.get(threadId)?.maxLoad?.cwd !== cwd
+          )
+            return yield* refused;
+          const { config } = yield* client
+            .request("config/read", { cwd, includeLayers: false })
+            .pipe(
+              withAppServerDeadline("config/read"),
+              Effect.mapError(() => refused),
+            );
+          const account = yield* client.request("account/read", {}).pipe(
+            withAppServerDeadline("account/read"),
+            Effect.mapError(() => refused),
+          );
+          if (
+            account.account?.type !== "chatgpt" ||
+            !codexRoutesSpendNativeQuota(account, config) ||
+            (config.model_provider ?? "openai") !== "openai"
+          )
+            return yield* refused;
+          const usage = yield* client.request("account/rateLimits/read", null).pipe(
+            withAppServerDeadline("account/rateLimits/read"),
+            Effect.mapError(() => refused),
+          );
+          const now = yield* DateTime.now;
+          const approved = yield* turn.approvedAutoProvider;
+          const load = loadedConfig.get(threadId)?.maxLoad;
+          if (
+            !approved ||
+            approved.driver !== CODEX_PROVIDER ||
+            approved.instanceId !== adapterOptions.instanceId ||
+            approved.model !== params.model ||
+            !load ||
+            load.cwd !== cwd ||
+            load.model !== approved.model ||
+            account.account.email !== approved.auth.email ||
+            !usage.accountId ||
+            usage.accountId.trim() !== approved.auth.workspaceId ||
+            usage.ordinaryUsageAllowed === false ||
+            exhaustedUsageWindow(
+              {
+                driver: CODEX_PROVIDER,
+                models: [],
+                usageLimits: codexRateLimitsToLimits({
+                  checkedAt: DateTime.formatIso(now),
+                  snapshot: usage.rateLimits,
+                  rateLimitsByLimitId: usage.rateLimitsByLimitId,
+                }),
+              },
+              DateTime.toEpochMillis(now),
+              approved.model,
+            )
+          )
+            return yield* refused;
+        });
+
         const startNativeTurn = Effect.fn("CodexAdapter.startNativeTurn")(
           function* (
             turnInput: ProviderAdapter.ProviderAdapterTurnInput,
@@ -9164,7 +9262,13 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }
               const goal = continuesRestartGoal ? goalsByNativeThread.get(threadId) : undefined;
               const activeGoal = goal?.status === "active" ? goal : undefined;
-              if (activeGoal?.objective === restartObjective) break;
+              if (activeGoal?.objective === restartObjective) {
+                if (turnInput.approvedAutoProvider) {
+                  yield* verifyAutoTurn(threadId, turnInput, turnStartParams);
+                  if (orphanTurns.has(threadId)) continue;
+                }
+                break;
+              }
               restartObjective = activeGoal?.objective;
               input =
                 activeGoal === undefined
@@ -9247,7 +9351,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           goalActivations.set(threadId, activation);
           yield* Effect.gen(function* () {
             const goalBeforeStart = goalsByNativeThread.get(threadId);
-            yield* applyThreadName(threadId, turnInput.appThread.title);
+            if (!turnInput.approvedAutoProvider)
+              yield* applyThreadName(threadId, turnInput.appThread.title);
             yield* startNativeTurn(turnInput, yield* codexInput);
             if (activation.stopped) return;
             // A blocked update can land while the first turn starts; do not force active.
@@ -9647,6 +9752,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
         const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CODEX_PROVIDER,
+          checksAutoLaunch: true,
           providerSessionId: input.providerSessionId,
           // Turn start republishes this record, so it carries the step MCP startup is still on.
           get providerSession() {
@@ -9750,6 +9856,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                           mcpServerNames,
                           backgroundCompaction,
                           mcpSession !== undefined,
+                          response,
                         );
                       }),
                     ),
@@ -10000,7 +10107,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 );
               }
               // Not in startNativeTurn: a retry would replay its captured, possibly stale title.
-              if (nativeThreadId != null) {
+              if (nativeThreadId != null && !turnInput.approvedAutoProvider) {
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
               }
               yield* startNativeTurn(

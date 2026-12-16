@@ -292,6 +292,7 @@ function CommandPaletteContent() {
   const projects = useAtomValue(environmentProjects.projectsAtom);
   const threads = useAtomValue(environmentThreadShells.visibleThreadShellsAtom);
   const draft = useAtomValue(newChatDraftAtom);
+  const cleanSidebar = useAtomValue(preferencesAtom, (prefs) => prefs.cleanSidebarEnabled);
   const boringSidebarEnabled = useAtomValue(preferencesAtom, (prefs) =>
     prefs.labsWarningAccepted ? prefs.boringSidebarEnabled : null,
   );
@@ -485,7 +486,14 @@ function CommandPaletteContent() {
       });
     }
 
-    if (boringSidebarEnabled !== null) {
+    actions.push({
+      key: "toggleCleanSidebar",
+      kind: "action",
+      title: cleanSidebar ? m(msg("Turn off clean sidebar")) : m(msg("Turn on clean sidebar")),
+      searchTerms: ["clean sidebar", "session layout", m(msg("Clean sidebar"))],
+      run: () => void savePreferences({ cleanSidebarEnabled: !cleanSidebar }),
+    });
+    if (!cleanSidebar && boringSidebarEnabled !== null) {
       actions.push({
         key: "toggleBoringSidebar",
         kind: "action",
@@ -641,6 +649,7 @@ function CommandPaletteContent() {
     activeThread,
     activeThreadRef,
     boringSidebarEnabled,
+    cleanSidebar,
     canMoveWorkspace,
     shareWithGuestAllowed,
     canTriage,

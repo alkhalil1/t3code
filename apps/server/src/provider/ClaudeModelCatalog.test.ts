@@ -6,6 +6,8 @@ import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   type ClaudeModelCatalog,
   claudeReportedModels,
+  parseClaudeEffortCapSources,
+  verifiedClaudeMaxModels,
   formatClaudeVersionUpgradeMessage,
   getClaudeCatalogModelCapabilities,
   normalizeClaudeCatalogEffort,
@@ -20,6 +22,44 @@ import {
   scopeClaudeUpgradeMessageToChannel,
   withClaudeCodeModelRoutes,
 } from "./ClaudeModelCatalog.ts";
+
+it("verifies native Max only for an exact, uncapped and unmapped Claude route", () => {
+  const slug = "claude-fable-5-2";
+  const row = {
+    value: slug,
+    displayName: "Test",
+    description: "",
+    supportsEffort: true,
+    supportedEffortLevels: ["max" as const],
+  };
+  const catalog = BUNDLED_CLAUDE_MODEL_CATALOG;
+  assert.deepStrictEqual(verifiedClaudeMaxModels(catalog, [row], []), [slug]);
+  for (const sources of [[], [{ settings: { maxEffortLevel: "max" } }]]) {
+    const caps = parseClaudeEffortCapSources({ sources, effective: { maxEffortLevel: "high" } });
+    assert.deepStrictEqual(verifiedClaudeMaxModels(catalog, [row], caps ?? []), []);
+  }
+  assert.deepStrictEqual(verifiedClaudeMaxModels(catalog, [row], [{ maxEffortLevel: "high" }]), []);
+  assert.deepStrictEqual(
+    verifiedClaudeMaxModels(catalog, [row], [{ modelMaxEffortLevels: new Map([[slug, "high"]]) }]),
+    [],
+  );
+  for (const rows of [
+    [],
+    [row, row],
+    [{ ...row, resolvedModel: "another" }],
+    [{ ...row, value: "fable", resolvedModel: slug }],
+    [{ ...row, supportsEffort: false }],
+  ]) {
+    assert.deepStrictEqual(verifiedClaudeMaxModels(catalog, rows, []), []);
+  }
+  const mapped = {
+    models: catalog.models.map((entry) => ({
+      ...entry,
+      runtime: { ...entry.runtime, effortMap: { max: "high" } },
+    })),
+  };
+  assert.deepStrictEqual(verifiedClaudeMaxModels(mapped, [row], []), []);
+});
 
 const manifest = (): ModelManifestData => ({
   version: 1,

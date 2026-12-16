@@ -8,6 +8,10 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import { autoFingerprint, certifyMaxModels } from "@t3tools/shared/autoLaunch";
+import type { ServerProvider } from "@t3tools/contracts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -57,6 +61,8 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 };
 
 interface LaunchFixtureOptions {
+  readonly getSnapshot?: ProviderAdapterRegistry.ProviderAdapterRegistryV2Shape["getSnapshot"];
+  readonly providerRegistry?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
@@ -85,9 +91,16 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
   const setupCalls: Array<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput> = [];
   const base = McpToolkitSupport.makeMcpTestBaseLayer({
     prefix: "t3-launch-test-",
+    ...(options.providerRegistry ? { providerRegistry: options.providerRegistry } : {}),
     name: "thread-launch",
     baseDir: options.workspaceRoot,
-    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter]),
+    adapterRegistry: Layer.effect(
+      ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+      Effect.map(ProviderAdapterRegistry.ProviderAdapterRegistryV2, (registry) => ({
+        ...registry,
+        ...(options.getSnapshot ? { getSnapshot: options.getSnapshot } : {}),
+      })),
+    ).pipe(Layer.provide(ProviderAdapterRegistry.layerFromAdapters([codexAdapter]))),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -219,6 +232,7 @@ function launchInput(options: {
 const preparationSettled = (threadId: ThreadId) =>
   Effect.gen(function* () {
     const threads = yield* ThreadManagement.ThreadManagementService;
+    const afterSequence = yield* threads.getThreadEventSequence(threadId);
     const initial = yield* threads.getThreadProjection(threadId);
     const initialStatus = initial.runs[0]?.status;
     if (
@@ -228,7 +242,7 @@ const preparationSettled = (threadId: ThreadId) =>
     ) {
       return initial;
     }
-    yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+    yield* threads.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
       Stream.filter((stored) => {
         if (stored.event.type !== "run.updated") return false;
         const status = stored.event.payload.status;
@@ -239,6 +253,173 @@ const preparationSettled = (threadId: ThreadId) =>
     );
     return yield* threads.getThreadProjection(threadId);
   });
+
+const checkAutoPreparation = (
+  repo: string,
+  workspaceStrategy: ThreadLaunch.ThreadLaunchInput["workspaceStrategy"],
+) =>
+  Effect.gen(function* () {
+    const checkedAt = yield* DateTime.now;
+    const now = DateTime.toEpochMillis(checkedAt);
+    const model = modelSelection.model;
+    const auth = {
+      status: "authenticated",
+      type: "chatgpt",
+      email: "test@example.invalid",
+      workspaceId: "team-one",
+    } as const;
+    const accepted: ServerProvider = {
+      instanceId: modelSelection.instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      auth,
+      checkedAt: DateTime.formatIso(checkedAt),
+      skills: [],
+      slashCommands: [],
+      ...certifyMaxModels(auth, [model]),
+      models: [
+        {
+          slug: model,
+          name: "Model",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "reasoningEffort",
+                type: "select",
+                label: "Reasoning",
+                options: [{ id: "max", label: "Max" }],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    let current = accepted;
+    const providerRegistry = Layer.effect(
+      ProviderRegistry.ProviderRegistry,
+      Effect.map(ProviderRegistry.ProviderRegistry, (registry) =>
+        ProviderRegistry.ProviderRegistry.of({
+          ...registry,
+          getProviders: Effect.sync(() => [current]),
+        }),
+      ),
+    ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+    const entered = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const writerInputs: string[] = [];
+    const fixture = makeLaunchFixture({
+      workspaceRoot: repo,
+      providerRegistry,
+      generateBranchName: (input) => {
+        writerInputs.push(input.message);
+        return Effect.succeed({ branch: "generated" });
+      },
+      getSnapshot: () => Effect.sync(() => current),
+      runSetup: () =>
+        Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Deferred.await(resume)),
+          Effect.as({ status: "no-script" as const }),
+        ),
+    });
+    const guard = { fingerprint: autoFingerprint(accepted, model)!, expiresAt: now + 86400000 };
+    const request = {
+      ...launchInput({
+        command: "command:auto:launch",
+        message: "Site",
+        workspace: { type: "root", branch: "main" },
+      }),
+      title: "Site",
+      generateTitle: true,
+      autoGuard: guard,
+      modelSelection: { ...modelSelection, options: [{ id: "reasoningEffort", value: "max" }] },
+    };
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      for (const change of [
+        { auth: { ...accepted.auth, workspaceId: "team-two" } },
+        { verifiedMaxModels: [] },
+        { modelsIncomplete: true },
+        { enabled: false },
+      ]) {
+        current = { ...accepted, ...change };
+        const refused = yield* launches.launch(request).pipe(Effect.flip);
+        assert.equal(refused._tag, "ThreadLaunchError");
+      }
+      current = accepted;
+      yield* launches
+        .launch({ ...request, autoGuard: { ...guard, expiresAt: now } })
+        .pipe(Effect.flip);
+      yield* launches.launch({ ...request, modelSelection }).pipe(Effect.flip);
+      assert.isEmpty(yield* threads.listProjectThreads({ projectId, includeSubagents: false }));
+      const preparing = yield* launches.launch({
+        ...request,
+        commandId: CommandId.make("command:swap"),
+        initialMessage: { ...request.initialMessage!, messageId: MessageId.make("message:swap") },
+        workspaceStrategy,
+      });
+      yield* Deferred.await(entered);
+      const swapped = { ...auth, workspaceId: "another" };
+      current = { ...accepted, auth: swapped, ...certifyMaxModels(swapped, [model]) };
+      yield* Deferred.succeed(resume, undefined);
+      const refused = yield* preparationSettled(preparing.threadId);
+      assert.equal(refused.thread.title, "New thread");
+      assert.isUndefined(refused.thread.titleRegeneration);
+      assert.isEmpty(writerInputs);
+      const failed = refused.runs[0]!;
+      assert.deepStrictEqual(failed.autoGuard, guard);
+      assert.equal(failed.status, "failed");
+      current = accepted;
+      yield* launches.retryPreparation({
+        commandId: CommandId.make("command:retry-auto"),
+        threadId: preparing.threadId,
+        runId: failed.id,
+      });
+      const retried = (yield* preparationSettled(preparing.threadId)).runs[0]!;
+      assert.equal(retried.status, "starting");
+      assert.deepStrictEqual(retried.autoGuard, guard);
+      const first = yield* launches.launch(request);
+      const started = (yield* preparationSettled(first.threadId)).runs[0]!;
+      assert.equal(started.status, "starting");
+      assert.deepStrictEqual(started.autoGuard, guard);
+      current = { ...accepted, verifiedMaxModels: [] };
+      const replay = yield* launches.launch(request);
+      assert.equal(replay.threadId, first.threadId);
+      assert.isEmpty(writerInputs);
+      yield* launches.launch(
+        launchInput({
+          command: "command:manual",
+          message: "Manual",
+          workspace: { type: "root", branch: "main" },
+        }),
+      );
+      assert.lengthOf(yield* threads.listProjectThreads({ projectId, includeSubagents: false }), 3);
+    }).pipe(Effect.provide(fixture.layer));
+  });
+
+it.live("rechecks Auto at first launch, keeping receipt replay and manual sends independent", () =>
+  withGitRepo("launch-auto-", ({ repo }) =>
+    checkAutoPreparation(repo, { type: "worktree", baseRef: "main" }),
+  ),
+);
+
+it.effect("withholds Auto from naming writers through failed setup, retry and receipt replay", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const repo = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "launch-auto-mock-" }),
+    );
+    yield* checkAutoPreparation(repo, {
+      type: "existing_worktree",
+      worktreePath: repo,
+      branch: "t3/1234abcd",
+    });
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.live("bounds concurrent first launches to one thread per command and replays idempotently", () =>
   withGitRepo("launch-concurrent-", ({ repo }) =>

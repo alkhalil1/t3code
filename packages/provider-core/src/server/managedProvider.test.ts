@@ -1,3 +1,4 @@
+import { certifyMaxModels } from "@t3tools/shared/autoLaunch";
 import { describe, it, assert } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -702,6 +703,114 @@ describe("makeManagedServerProvider", () => {
           ],
         });
         assert.deepStrictEqual(yield* provider.getSnapshot, update);
+      }),
+    ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect("revokes Max on a usage-only account change until a fresh full check", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const auth = {
+          status: "authenticated",
+          type: "chatgpt",
+          email: "a@example.invalid",
+          workspaceId: "one",
+        } as const satisfies ServerProvider["auth"];
+        let identity: { email: string; workspaceId: string } = auth;
+        const usageLimits = { checkedAt: "2026-04-10T00:05:00.000Z", windows: [] };
+        const oldEnrichment = yield* Deferred.make<() => Effect.Effect<void>>();
+        let began = yield* Deferred.make<void>();
+        let finish = yield* Deferred.make<void>();
+        let holdFullCheck = false;
+        let usageResult: "same" | "signed-out" | "unsupported" | "route" | "partial" = "same";
+        const provider = yield* makeManagedServerProvider<TestSettings>({
+          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+          getSettings: Effect.succeed({ enabled: true }),
+          streamSettings: Stream.empty,
+          haveSettingsChanged: () => false,
+          initialSnapshot: () => Effect.succeed(initialSnapshot),
+          checkProvider: Effect.gen(function* () {
+            const current = { ...auth, ...identity };
+            if (holdFullCheck) {
+              yield* Deferred.succeed(began, undefined);
+              yield* Deferred.await(finish);
+            }
+            return {
+              ...refreshedSnapshot,
+              auth: current,
+              usageLimits,
+              ...certifyMaxModels(current, ["native"]),
+            };
+          }),
+          checkUsageLimits: Effect.sync(() => {
+            if (usageResult === "signed-out") return undefined;
+            return {
+              usageLimits:
+                usageResult === "unsupported"
+                  ? { ...usageLimits, unavailable: { reason: "unsupported" as const } }
+                  : usageLimits,
+              auth: usageResult === "partial" ? { email: identity.email } : identity,
+              invalidateMax: usageResult === "route",
+            };
+          }),
+          enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+            Deferred.succeed(oldEnrichment, () => publishSnapshot(snapshot)),
+          refreshOnInterval: false,
+        });
+        yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+        for (const next of [
+          { ...auth, workspaceId: "two" },
+          { ...auth, email: "b@example.invalid", workspaceId: "two" },
+        ]) {
+          const previous = yield* provider.getSnapshot;
+          assert.deepStrictEqual(previous.verifiedMaxModels, ["native"]);
+          identity = next;
+          yield* provider.refreshUsage!();
+          yield* (yield* Deferred.await(oldEnrichment))();
+          yield* provider.refreshUsage!();
+          const changed = yield* provider.getSnapshot;
+          assert.equal(changed.auth.email, next.email);
+          assert.equal(changed.auth.workspaceId, next.workspaceId);
+          assert.isUndefined(changed.verifiedMaxAccount);
+          assert.isUndefined(changed.verifiedMaxModels);
+          const rechecked = yield* provider.refresh;
+          assert.deepStrictEqual(rechecked.verifiedMaxModels, ["native"]);
+          assert.notEqual(rechecked.verifiedMaxAccount, previous.verifiedMaxAccount);
+        }
+        for (usageResult of ["same", "signed-out", "unsupported", "route", "partial"] as const) {
+          yield* provider.refreshUsage!();
+          const checked = yield* provider.getSnapshot;
+          assert.equal(!!checked.verifiedMaxAccount, usageResult === "same");
+          assert.equal(!!checked.verifiedMaxModels, usageResult === "same");
+          yield* provider.refresh;
+        }
+        usageResult = "same";
+        holdFullCheck = true;
+        const stale = yield* provider.refresh.pipe(Effect.forkChild);
+        yield* Deferred.await(began);
+        identity = auth;
+        yield* provider.refreshUsage!();
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(stale);
+        const latest = yield* provider.getSnapshot;
+        assert.equal(latest.auth.workspaceId, "one");
+        assert.isUndefined(latest.verifiedMaxModels);
+        began = yield* Deferred.make<void>();
+        finish = yield* Deferred.make<void>();
+        const beforeSwitchBack = yield* provider.refresh.pipe(Effect.forkChild);
+        yield* Deferred.await(began);
+        identity = { ...auth, workspaceId: "two" };
+        yield* provider.refreshUsage!();
+        identity = auth;
+        yield* provider.refreshUsage!();
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(beforeSwitchBack);
+        const returned = yield* provider.getSnapshot;
+        assert.equal(returned.auth.workspaceId, "one");
+        assert.isUndefined(returned.verifiedMaxAccount);
+        assert.isUndefined(returned.verifiedMaxModels);
+        holdFullCheck = false;
+        assert.deepStrictEqual((yield* provider.refresh).verifiedMaxModels, ["native"]);
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );

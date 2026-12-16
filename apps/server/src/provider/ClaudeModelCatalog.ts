@@ -3,10 +3,11 @@ import {
   type ModelCapabilities,
   type ModelSelection,
   ProviderDriverKind,
+  type ServerProvider,
   type ServerProviderModel,
   type ServerProviderUpdateRequiredModel,
 } from "@t3tools/contracts";
-import type { ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
+import type { AccountInfo, ModelInfo as ClaudeModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import * as Option from "effect/Option";
 import {
   getModelSelectionStringOptionValue,
@@ -426,6 +427,114 @@ export function scopeClaudeUpgradeMessageToChannel<
   return message === undefined ? provider : { ...provider, message };
 }
 
+export function claudeEffectiveBaseUrl(settings: { readonly effective?: unknown } | undefined) {
+  const env =
+    settings?.effective && typeof settings.effective === "object" && "env" in settings.effective
+      ? settings.effective.env
+      : undefined;
+  return env && typeof env === "object" && "ANTHROPIC_BASE_URL" in env
+    ? typeof env.ANTHROPIC_BASE_URL === "string"
+      ? env.ANTHROPIC_BASE_URL
+      : undefined
+    : undefined;
+}
+
+// `getSettings` exists at runtime but is missing from the SDK's `Query` type, and older CLIs
+// reject the control request.
+export type ClaudeSettingsQuery = {
+  readonly getSettings?: () => Promise<{
+    readonly effective?: unknown;
+    readonly sources?: unknown;
+  }>;
+};
+
+function parseClaudeMaxEffortLevel(value: unknown): ClaudeEffortLevel | undefined {
+  return CLAUDE_EFFORT_LEVELS.find((level) => level === value);
+}
+
+function parseClaudeModelMaxEffortLevels(
+  modelSettings: unknown,
+): ReadonlyMap<string, ClaudeEffortLevel> | undefined {
+  if (!modelSettings || typeof modelSettings !== "object") return undefined;
+  const levels = new Map<string, ClaudeEffortLevel>();
+  for (const [model, settings] of Object.entries(modelSettings)) {
+    const level = parseClaudeMaxEffortLevel(
+      settings && typeof settings === "object"
+        ? (settings as { readonly maxEffortLevel?: unknown }).maxEffortLevel
+        : undefined,
+    );
+    if (level) levels.set(model, level);
+  }
+  return levels.size > 0 ? levels : undefined;
+}
+
+function parseClaudeEffortCapSource(settings: unknown): ClaudeEffortCapSource | undefined {
+  if (!settings || typeof settings !== "object") return undefined;
+  const { maxEffortLevel, modelSettings } = settings as {
+    readonly maxEffortLevel?: unknown;
+    readonly modelSettings?: unknown;
+  };
+  const level = parseClaudeMaxEffortLevel(maxEffortLevel);
+  const modelMaxEffortLevels = parseClaudeModelMaxEffortLevels(modelSettings);
+  return level || modelMaxEffortLevels
+    ? {
+        ...(level ? { maxEffortLevel: level } : {}),
+        ...(modelMaxEffortLevels ? { modelMaxEffortLevels } : {}),
+      }
+    : undefined;
+}
+
+// The merged settings can contain a policy cap absent from the per-file sources.
+export function parseClaudeEffortCapSources(
+  settings: { readonly effective?: unknown; readonly sources?: unknown } | undefined,
+): ReadonlyArray<ClaudeEffortCapSource> | undefined {
+  const sources = Array.isArray(settings?.sources)
+    ? settings.sources.flatMap((source) => {
+        const parsed = parseClaudeEffortCapSource(
+          source && typeof source === "object"
+            ? (source as { readonly settings?: unknown }).settings
+            : undefined,
+        );
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  const merged = parseClaudeEffortCapSource(settings?.effective);
+  if (merged) sources.push(merged);
+  return sources.length > 0 ? sources : undefined;
+}
+
+export function claudeSessionConfirmsMax(
+  catalog: ClaudeModelCatalog,
+  model: string,
+  auth: ServerProvider["auth"],
+  account: AccountInfo,
+  models: readonly ClaudeModelInfo[],
+  settings: { readonly effective?: unknown; readonly sources?: unknown } | undefined,
+) {
+  const effective = settings?.effective;
+  if (
+    !effective ||
+    typeof effective !== "object" ||
+    !("effortLevel" in effective) ||
+    effective.effortLevel !== "max" ||
+    ("model" in effective && effective.model !== model) ||
+    claudeEffectiveBaseUrl(settings) ||
+    account.apiProvider !== "firstParty" ||
+    !account.tokenSource ||
+    account.tokenSource === "none" ||
+    (account.apiKeySource && account.apiKeySource !== "none") ||
+    !auth.email ||
+    account.email !== auth.email ||
+    !auth.workspaceId ||
+    account.organization !== auth.workspaceId ||
+    !auth.type ||
+    account.subscriptionType !== auth.type
+  )
+    return false;
+  const sources = parseClaudeEffortCapSources(settings) ?? [];
+  return verifiedClaudeMaxModels(catalog, models, sources).includes(model);
+}
+
 /** Claude Code's effort levels, lowest first. */
 export const CLAUDE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 export type ClaudeEffortLevel = (typeof CLAUDE_EFFORT_LEVELS)[number];
@@ -490,6 +599,58 @@ function resolveClaudeModelMaxEffortLevels(
   return resolved;
 }
 
+function claudeEffortCeiling(
+  catalog: ClaudeModelCatalog,
+  sources: readonly ClaudeEffortCapSource[],
+) {
+  const resolvedSources = sources.map((source) => ({
+    maxEffortLevel: source.maxEffortLevel,
+    modelMaxEffortLevels: resolveClaudeModelMaxEffortLevels(catalog, source.modelMaxEffortLevels),
+  }));
+  return (slug: string) =>
+    resolvedSources.reduce<ClaudeEffortLevel | undefined>((lowest, source) => {
+      const level = source.modelMaxEffortLevels.get(slug) ?? source.maxEffortLevel;
+      return level &&
+        level !== "max" &&
+        (!lowest || claudeEffortRank(level) < claudeEffortRank(lowest))
+        ? level
+        : lowest;
+    }, undefined);
+}
+
+export function verifiedClaudeMaxModels(
+  catalog: ClaudeModelCatalog,
+  reported: readonly ClaudeModelInfo[],
+  sources: readonly ClaudeEffortCapSource[],
+) {
+  const ceiling = claudeEffortCeiling(catalog, sources);
+  const routed = withClaudeCodeModelRoutes(catalog, reported);
+  return routed.models.flatMap(({ model, apiModel, runtime }) => {
+    const slug = model.slug;
+    const matches = reported.filter((row) => row.value === slug);
+    const row = matches[0];
+    if (
+      !row ||
+      matches.length !== 1 ||
+      (row.resolvedModel !== undefined && row.resolvedModel !== slug) ||
+      model.isCustom ||
+      model.isLegacy ||
+      ceiling(slug) ||
+      (apiModel && apiModel !== slug) ||
+      runtime.modelSuffixes !== undefined ||
+      !row.supportsEffort ||
+      row.supportedEffortLevels?.filter((level) => level === "max").length !== 1 ||
+      normalizeClaudeCatalogEffort(
+        routed,
+        resolveClaudeCatalogEffort(routed, slug, "max"),
+        slug,
+      ) !== "max"
+    )
+      return [];
+    return [slug];
+  });
+}
+
 /**
  * Claude Code clamps efforts above `maxEffortLevel` to the model's highest level under it, so
  * such options are relabelled, not removed, keeping stored selections valid. Per-model caps
@@ -501,24 +662,11 @@ export function capClaudeCatalogEffort(
   sources: ReadonlyArray<ClaudeEffortCapSource>,
 ): ReadonlyArray<ServerProviderModel> {
   if (sources.length === 0) return models;
-  const resolvedSources = sources.map((source) => ({
-    maxEffortLevel: source.maxEffortLevel,
-    modelMaxEffortLevels: resolveClaudeModelMaxEffortLevels(catalog, source.modelMaxEffortLevels),
-  }));
+  const ceiling = claudeEffortCeiling(catalog, sources);
   return models.map((model) => {
     // Custom model labels are user-authored, so they are left alone.
     if (model.isCustom || !model.capabilities?.optionDescriptors) return model;
-    const modelMaxEffortLevel = resolvedSources.reduce<ClaudeEffortLevel | undefined>(
-      (lowest, source) => {
-        const level = source.modelMaxEffortLevels.get(model.slug) ?? source.maxEffortLevel;
-        return level &&
-          level !== "max" &&
-          (!lowest || claudeEffortRank(level) < claudeEffortRank(lowest))
-          ? level
-          : lowest;
-      },
-      undefined,
-    );
+    const modelMaxEffortLevel = ceiling(model.slug);
     if (!modelMaxEffortLevel) return model;
     const capRank = claudeEffortRank(modelMaxEffortLevel);
     return {

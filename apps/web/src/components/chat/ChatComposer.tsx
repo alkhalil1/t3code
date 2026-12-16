@@ -298,6 +298,7 @@ import { Button } from "../ui/button";
 import { closeOpenPopups } from "../ui/open-popups";
 import { Spinner } from "../ui/spinner";
 import { useManagedPolicy } from "../../state/managedPolicy";
+import { isManagedDriverAllowed } from "@t3tools/contracts";
 import { hasProviderSetup } from "./ProviderStatusBanner";
 import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
@@ -364,6 +365,7 @@ import {
 } from "./preparingComposerImages";
 import { HELD_COMPOSER_SEND_BANNER_ID } from "./ComposerHeldSendBanner";
 import { ComposerControlsBar } from "./ComposerControlsBar";
+import { AutoModelDialog } from "./AutoModelDialog";
 import { composerCommandKeyHandler } from "./composerCommandKey";
 import { promptSuggestionToAccept, usePromptSuggestion } from "./usePromptSuggestion";
 import { useFreshSessionArmed } from "./freshSessionArms";
@@ -451,6 +453,7 @@ export interface ChatComposerHandle {
     selectedModelSelection: ModelSelection;
     multipleModelSelections: ReadonlyArray<ModelSelection> | null;
     providerAvailable: boolean;
+    autoModeBlocked?: boolean;
     selectedProvider: ProviderDriverKind;
     selectedModel: string;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
@@ -462,6 +465,7 @@ export interface ChatComposerHandle {
 
 export interface ChatComposerProps {
   composerDraftTarget: ScopedThreadRef | DraftId;
+  allowAutoModel?: boolean;
   environmentId: EnvironmentId;
   canOperateThread: boolean;
   attachmentUploadsCapabilityKnown: boolean;
@@ -944,6 +948,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const handleMultipleModelSelectionsChangeStable = useStableCallback(
     (next: React.SetStateAction<ReadonlyArray<ModelSelection> | null>) => {
       cancelHeldSend();
+      if (next !== null) {
+        const store = useComposerDraftStore.getState();
+        const draft = store.getComposerDraft(composerDraftTarget);
+        if (draft?.autoPick && draft.activeProvider) {
+          store.setModelSelection(
+            composerDraftTarget,
+            draft.modelSelectionByProvider[draft.activeProvider],
+            { explicit: true },
+          );
+        }
+      }
       setMultipleModelSelections(next);
     },
   );
@@ -1238,6 +1253,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       ? undefined
       : clampManagedRuntimeMode(managedPolicy, compatibleRuntimeMode, compatibleRuntimeModes);
 
+  const autoModeBlocked =
+    !props.allowAutoModel ||
+    providerCatalogPending ||
+    lockedProvider !== null ||
+    getModelDisabledReason(selectedInstanceId, selectedModel) !== null ||
+    !isManagedDriverAllowed(managedPolicy, selectedProvider) ||
+    compatibleRuntimeMode !== runtimeMode ||
+    compatibleRuntimeModeOptions.some(
+      (option) => option.mode === runtimeMode && option.disabledReason,
+    );
   const providerSendBlockReason = getAntigravitySendBlockReason(
     selectedProviderEntry?.snapshot,
     selectedModel,
@@ -1324,6 +1349,24 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const [isDragOverComposer, setIsDragOverComposer] = useState(false);
   const [isComposerPrimaryActionsCompact, setIsComposerPrimaryActionsCompact] = useState(false);
   const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
+  const [autoDraft, setAutoDraft] = useState<DraftId | null>(null);
+  const autoEligible =
+    props.allowAutoModel &&
+    routeKind === "draft" &&
+    draftId &&
+    composerDraftTarget === draftId &&
+    !threadHasStarted(activeThread) &&
+    lockedProvider === null &&
+    multipleModelSelections === null &&
+    canOperateThread &&
+    !isSendBusy &&
+    !providerCatalogPending &&
+    environmentUnavailable === null;
+  const openAutoModel = useStableCallback(() => {
+    cancelHeldSend();
+    setIsComposerModelPickerOpen(false);
+    setAutoDraft(draftId);
+  });
   const isMobileViewport = useMediaQuery("max-sm");
   const isSoftwareKeyboardOpen = useSoftwareKeyboardOpen();
   const [isComposerFocused, setIsComposerFocused] = useState(false);
@@ -3224,6 +3267,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         terminalOpen={terminalOpen}
         modelPickerOpen={isComposerModelPickerOpen}
         onModelPickerOpenChange={setIsComposerModelPickerOpen}
+        onAutoModel={autoEligible ? openAutoModel : undefined}
         modelPickerIconClassName={composerProviderState.modelPickerIconClassName}
         getModelDisabledReason={getModelDisabledReason}
       />
@@ -4329,6 +4373,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   : selection,
               )
             : null,
+        autoModeBlocked,
         providerAvailable:
           multipleModelSelections !== null ||
           (!noProviderAvailable && providerSendBlockReason === null),
@@ -4418,6 +4463,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       setMultipleModelSelections,
       routeKind,
       noProviderAvailable,
+      autoModeBlocked,
       providerSendBlockReason,
       selectedPromptEffort,
       selectedProvider,
@@ -5040,6 +5086,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   return (
     <>
       {composerForm}
+      {autoEligible && autoDraft && autoDraft === draftId ? (
+        <AutoModelDialog
+          key={autoDraft}
+          draftId={autoDraft}
+          environmentId={environmentId}
+          entries={providerInstanceEntries.filter((entry) =>
+            isManagedDriverAllowed(managedPolicy, entry.driverKind),
+          )}
+          preferences={settings.providerModelPreferences}
+          runtimeMode={runtimeMode}
+          unsupportedInput={
+            !holdsNoAttachedContext || composerTerminalContexts.length > 0 || replyTo !== null
+          }
+          getModelDisabledReason={getModelDisabledReason}
+          onClose={(manual) => {
+            setAutoDraft(null);
+            if (manual) setIsComposerModelPickerOpen(true);
+          }}
+        />
+      ) : null}
       {addProviderRequest ? (
         <Suspense fallback={null}>
           <LazyComposerAddProviderDialog

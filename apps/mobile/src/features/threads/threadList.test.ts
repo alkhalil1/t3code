@@ -49,6 +49,8 @@ import {
   resolveThreadListRowStatus,
   resolveThreadListStatus,
   resolveThreadListWokeAt,
+  pendingThreadRowAccessibilityLabel,
+  threadListRowAccessibilityLabel,
   threadListRowsAreEqual,
   threadHasUnseenCompletion,
 } from "./threadList";
@@ -225,6 +227,46 @@ describe("resolveThreadListStatus", () => {
     expect(resolveThreadListStatus(present({ ...raw, blockedOnThreadWait: false }))).toBe(
       "working",
     );
+  });
+
+  it("announces the status and complete branch name alongside a slim row's time", () => {
+    expect(
+      threadListRowAccessibilityLabel({
+        title: "Sync queue",
+        variant: "slim",
+        statusLabel: "Done",
+        branch: "fix/sync-queue",
+        timeLabel: "1d",
+        woke: false,
+        snoozeWakeLabel: undefined,
+        providerNameLabel: null,
+        hasQueuedMessages: false,
+        regeneratingTitle: false,
+      }),
+    ).toBe("Sync queue, Done, 1d, Branch, fix/sync-queue");
+  });
+
+  it("announces pending task branches and replaces the previous status with Woke", () => {
+    expect(pendingThreadRowAccessibilityLabel("Docs", true, "fix/guide")).toBe(
+      "Docs, Draft, Branch, fix/guide",
+    );
+    expect(pendingThreadRowAccessibilityLabel("Docs", false, null)).toBe(
+      "Docs, Sends on reconnect",
+    );
+    expect(
+      threadListRowAccessibilityLabel({
+        title: "Docs",
+        variant: "slim",
+        statusLabel: "Failed",
+        branch: null,
+        timeLabel: "1d",
+        woke: true,
+        snoozeWakeLabel: undefined,
+        providerNameLabel: null,
+        hasQueuedMessages: false,
+        regeneratingTitle: false,
+      }),
+    ).toBe("Docs, Woke");
   });
 
   it("settles a failure the user opened to ready in the row, keeping the raw status", () => {

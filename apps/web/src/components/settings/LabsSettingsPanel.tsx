@@ -28,6 +28,7 @@ import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../
 import { Switch } from "../ui/switch";
 import { commitNumberFieldOnEnter } from "./commitNumberFieldOnEnter";
 import { ScopedSwitch } from "./ScopedSwitch";
+import { ThreadOrganizationRow } from "./ThreadOrganizationRow";
 import {
   SettingResetButton,
   SettingsPageContainer,
@@ -121,6 +122,7 @@ function LabsSettings() {
       <SettingsSection id="beta" title={gt`Beta`}>
         <BoringSidebarRow />
         <ThreadGroupsRow />
+        <ThreadOrganizationRow />
         <ThreadGroupTintRow />
         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
         {/* Clerk is only mounted when this build has T3 Connect. */}
@@ -150,12 +152,17 @@ function BoringSidebarRow() {
       control={
         <Switch
           checked={settings.boringSidebarEnabled}
+          disabled={settings.cleanSidebarEnabled}
           onCheckedChange={(checked) => updateSettings({ boringSidebarEnabled: Boolean(checked) })}
           aria-label={gt`Boring sidebar (group by project)`}
         />
       }
     >
-      {settings.boringSidebarEnabled ? (
+      {settings.cleanSidebarEnabled ? (
+        <p className="pb-2 text-xs text-muted-foreground">
+          <T>Turn off Clean sidebar in Appearance to use project folders.</T>
+        </p>
+      ) : settings.boringSidebarEnabled ? (
         <div className="mt-2 mb-2 border-l-2 border-border/60 ps-3">
           <BoringSidebarMultilineRow />
         </div>

@@ -123,6 +123,7 @@ function useItemLabel() {
 
 export function SidebarRowLayoutRow() {
   const gt = useGT();
+  const cleanSidebar = useClientSettings((settings) => settings.cleanSidebarEnabled);
   const searchableSetting = useSearchableSetting();
   const isDefault = isDefaultSidebarRowLayout(
     resolveSidebarRowLayout(useClientSettings((settings) => settings.sidebarRowLayout)),
@@ -133,7 +134,11 @@ export function SidebarRowLayoutRow() {
   return (
     <SettingsRow
       {...searchableSetting("sidebar-row-layout")}
-      description={gt`Choose what sidebar thread cards show, and where.`}
+      description={
+        cleanSidebar
+          ? gt`Changes to your custom rows appear when you turn off Clean sidebar.`
+          : gt`Choose what sidebar thread cards show, and where.`
+      }
       resetAction={
         isDefault ? null : (
           <SettingResetButton

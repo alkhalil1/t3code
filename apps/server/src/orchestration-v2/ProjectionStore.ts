@@ -1,6 +1,7 @@
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import {
   isIntermediateCheckpointBaseline,
+  isListedThreadLineage,
   isOrchestrationV2WorkActive,
   findProviderHandoffAtRewindBoundary,
   applyOrchestrationV2ThreadVisit,
@@ -16,6 +17,7 @@ import { makeThreadFind } from "./ThreadFind.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
+  ThreadGroup,
   OrchestrationV2ThreadLinkMetadata,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -325,6 +327,44 @@ export function isSnoozed(
     thread.status === "failed" &&
     (snoozedAtMs === null || (completedAtMs !== null && completedAtMs > snoozedAtMs));
   return !wokeOnError;
+}
+
+// A wait marked for the user after the snooze wakes the member, as in the sidebar.
+export function groupMemberAsleep(member: OrchestrationV2ThreadShell, nowMs: number) {
+  return (
+    isSnoozed(member, nowMs) &&
+    !(member.pendingBackgroundTasks ?? []).some(
+      (task) =>
+        task.needsUserAction === true &&
+        (member.snoozedAt == null ||
+          task.needsUserActionAt === undefined ||
+          DateTime.toEpochMillis(member.snoozedAt) < Date.parse(task.needsUserActionAt)),
+    )
+  );
+}
+
+export function activeThreadGroups({ threads }: OrchestrationV2ThreadShellSnapshot) {
+  const groups = new Map<string, ThreadGroup>();
+  for (const member of threads) {
+    const group = member.group;
+    if (!group || !canJoinGroupOf(member)) continue;
+    const current = groups.get(group.id);
+    if (!current || (!current.icon && group.icon)) groups.set(group.id, group);
+  }
+  return [...groups.values()].sort(
+    (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+  );
+}
+
+/** Planning and the final check on the writer must agree on which members can supply a group. */
+export function canJoinGroupOf(member: OrchestrationV2ThreadShell) {
+  return (
+    member.group != null &&
+    member.deletedAt === null &&
+    member.archivedAt === null &&
+    member.delegatedFrom == null &&
+    isListedThreadLineage(member.lineage)
+  );
 }
 
 const ProjectionCheckpointContext = Schema.Struct({
@@ -663,6 +703,7 @@ export interface ShellSnapshotOptions {
   readonly familyOf?: ThreadId;
   readonly worktreePath?: string;
   readonly threadIds?: ReadonlyArray<ThreadId>;
+  readonly groupedOnly?: boolean;
   readonly groupId?: string;
 }
 
@@ -11402,6 +11443,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         worktreePath,
         threadIds,
         groupId,
+        groupedOnly,
         listedOnly = false,
         awarenessOnly = false,
       }: ShellSnapshotOptions & {
@@ -11612,7 +11654,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   END = lower(rtrim(replace(trim(${worktreePath}), '\\', '/'), '/'))`
             }${threadIds === undefined ? sql`` : sql` AND t.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}${
               groupId === undefined
-                ? sql``
+                ? groupedOnly
+                  ? sql` AND json_extract(t.payload_json, '$.group.id') IS NOT NULL`
+                  : sql``
                 : sql` AND json_extract(t.payload_json, '$.group.id') = ${groupId}`
             }
             ORDER BY t.updated_at ASC, t.thread_id ASC

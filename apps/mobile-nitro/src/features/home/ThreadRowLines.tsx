@@ -1,4 +1,5 @@
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { threadBranchColor } from "@t3tools/client-runtime/state/thread-status";
 import type { ThreadRowProviderInstance } from "@t3tools/client-runtime/state/thread-provider-instance";
 import {
   resolveSidebarRowLines,
@@ -338,10 +339,11 @@ export function renderThreadRowToken(
     }
     case "branch": {
       if (!content.branch) return null;
+      const color = threadBranchColor(content.branch);
       const branchIcon = content.isWorktree ? (
-        <WorktreeIcon size={13} color={tertiary} opacity={opacity} />
+        <WorktreeIcon size={13} color={color} opacity={opacity} />
       ) : (
-        <Icon name="arrow.triangle.branch" size={13} color={tertiary} opacity={opacity} />
+        <Icon name="arrow.triangle.branch" size={13} color={color} opacity={opacity} />
       );
       if (token.form === "compact") return branchIcon;
       return (
@@ -350,7 +352,7 @@ export function renderThreadRowToken(
           <Text
             fontSize={13}
             lineHeight={METADATA_LINE_HEIGHT}
-            color={tertiary}
+            color={foreground}
             numberOfLines={1}
             iosRenderer="core-text"
             ellipsizeMode="tail"
@@ -588,12 +590,15 @@ export function ThreadRowLines(props: {
                     numberOfLines={1}
                     iosRenderer="core-text"
                     ellipsizeMode="tail"
-                    layout={FLEX_GROW_LAYOUT}
+                    layout={TITLE_GROW_LAYOUT}
                   >
                     {props.error.text}
                   </Text>
                   {renderItems(
-                    shown.filter((token) => !isTextItem(token) && token.id !== "spacer"),
+                    shown.filter(
+                      (token) =>
+                        token.id === "branch" || (!isTextItem(token) && token.id !== "spacer"),
+                    ),
                     isTitleLine,
                   )}
                 </>

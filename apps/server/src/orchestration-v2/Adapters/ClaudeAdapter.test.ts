@@ -94,6 +94,7 @@ import { WorktreeToolkit } from "../../mcp/toolkits/worktree/tools.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
+  claudeSessionConfirmsMax,
   type ClaudeModelCatalog,
   resolveClaudeModelCatalog,
   withClaudeCodeModelRoutes,
@@ -1080,6 +1081,118 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           Effect.provideService(HostProcess.HomeDirectory, home),
         );
         assert.deepInclude(fromHome.settings, { skillOverrides: { lint: "off" } });
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    "max",
+    "cap",
+    "lower",
+    "missing",
+    "account",
+    "route",
+    "unverified",
+    "no-init",
+    "wrong-model",
+    "wrong-cwd",
+    "wrong-session",
+    "approval-revoked",
+    "settings-model",
+  ] as const)(
+    "checks Claude Auto in the destination query before prompt delivery (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const model = "claude-fable-5-2";
+        const instanceId = ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID;
+        const modelSelection = { instanceId, model, options: [{ id: "effort", value: "max" }] };
+        let reportInit: Effect.Effect<void> = Effect.void;
+        const h = yield* makeClaudeHarness({
+          modelSelection,
+          query: {
+            confirmsAutoLaunch: (catalog, slug, auth) =>
+              Effect.andThen(
+                reportInit,
+                Effect.succeed(
+                  claudeSessionConfirmsMax(
+                    catalog,
+                    slug,
+                    auth,
+                    {
+                      apiProvider: "firstParty",
+                      tokenSource: "claude.ai",
+                      email: "a@example.invalid",
+                      organization: scenario === "account" ? "two" : "one",
+                      subscriptionType: "max",
+                    },
+                    [
+                      {
+                        value: model,
+                        displayName: "Test",
+                        description: "",
+                        supportsEffort: true,
+                        supportedEffortLevels: ["max"],
+                        resolvedModel: scenario === "route" ? "another" : model,
+                      },
+                    ],
+                    scenario === "unverified"
+                      ? undefined
+                      : {
+                          effective:
+                            scenario === "missing"
+                              ? {}
+                              : {
+                                  effortLevel: scenario === "lower" ? "high" : "max",
+                                  ...(scenario === "settings-model" ? { model: "fallback" } : {}),
+                                },
+                          sources:
+                            scenario === "cap"
+                              ? [
+                                  {
+                                    settings: {
+                                      modelSettings: { [model]: { maxEffortLevel: "high" } },
+                                    },
+                                  },
+                                ]
+                              : [],
+                        },
+                  ),
+                ),
+              ),
+          },
+        });
+        const turn = yield* h.buildTurnInput("Work", { title: "Work" });
+        if (scenario !== "no-init") {
+          reportInit = h.claude.emitAndWait(
+            F.init({
+              session_id: scenario === "wrong-session" ? "another-session" : NATIVE_SESSION,
+              model: scenario === "wrong-model" ? "fallback" : model,
+              cwd: scenario === "wrong-cwd" ? "/elsewhere" : turn.runtimePolicy.cwd,
+            }),
+          );
+        }
+        let reads = 0;
+        const result = yield* h.runtime
+          .startTurn({
+            ...turn,
+            approvedAutoProvider: Effect.sync(() => {
+              if (scenario === "approval-revoked" && reads++ > 0) return undefined;
+              return {
+                model,
+                instanceId,
+                driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                auth: {
+                  status: "authenticated" as const,
+                  email: "a@example.invalid",
+                  workspaceId: "one",
+                  type: "max",
+                },
+              };
+            }),
+          })
+          .pipe(Effect.exit);
+        assert.equal(Exit.isSuccess(result), scenario === "max");
+        assert.isUndefined(h.claude.latestOptions()?.title);
+        assert.lengthOf(h.claude.offers(), scenario === "max" ? 1 : 0);
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 

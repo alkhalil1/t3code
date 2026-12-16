@@ -598,10 +598,33 @@ describe("environment shell synchronization", () => {
       );
       expect(reset.removedAt.size).toBe(0);
 
+      let revision = reset.groupDirectoryRevision;
+      for (const [sequence, group] of [
+        [6, { id: "g", name: "First" }],
+        [7, { id: "g", name: "Renamed" }],
+        [8, null],
+      ] as const) {
+        yield* Queue.offer(events, {
+          kind: "thread.patched",
+          sequence,
+          location: "active",
+          threadId: v2ThreadShell.id,
+          patch: { group },
+        });
+        const changed = Option.getOrThrow(
+          yield* stateWhere(
+            (state) => Option.getOrUndefined(state.snapshot)?.snapshotSequence === sequence,
+          ),
+        );
+        expect(changed.groupDirectoryRevision).not.toBe(revision);
+        expect(changed.removedAt.size).toBe(0);
+        revision = changed.groupDirectoryRevision;
+      }
+
       // A reconnect resumes the server-loaded shell from its cursor, with no second HTTP load.
       yield* SubscriptionRef.set(activeSession, Option.some({ ...familySession }));
       expect(yield* Queue.take(subscribeInputs)).toMatchObject({
-        afterSequence: 5,
+        afterSequence: 8,
         omitIdleSubagents: true,
         omitOlderSettled: true,
       });

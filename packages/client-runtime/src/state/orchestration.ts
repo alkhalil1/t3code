@@ -43,7 +43,7 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     /** Re-checks `threadTitles` when one of their threads leaves the shell, and the archive on any removal. */
     readonly shellState?: (
       environmentId: EnvironmentId,
-    ) => Atom.Atom<Pick<EnvironmentShellState, "removedAt">>;
+    ) => Atom.Atom<Pick<EnvironmentShellState, "removedAt" | "groupDirectoryRevision">>;
     /** Runs on each turn-range and full-thread diff the server answers. */
     readonly onCheckpointDiffAnswer?: QueryAnswerHandler<
       { readonly ignoreWhitespace?: boolean },
@@ -84,6 +84,15 @@ export function createOrchestrationEnvironmentAtoms<R, E>(
     });
   };
   return {
+    threadGroups: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:orchestration:thread-groups",
+      tag: ORCHESTRATION_V2_WS_METHODS.getThreadGroups,
+      staleTimeMs: 0,
+      idleTtlMs: 0,
+      refreshTrigger: ({ environmentId }) =>
+        shellState &&
+        Atom.make((get) => get(shellState(environmentId)).groupDirectoryRevision ?? 0),
+    }),
     threadTitles: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:orchestration:thread-titles",
       tag: ORCHESTRATION_V2_WS_METHODS.getThreadTitles,

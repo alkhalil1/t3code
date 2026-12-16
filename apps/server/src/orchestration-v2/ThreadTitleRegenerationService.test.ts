@@ -565,6 +565,42 @@ describe("ThreadTitleRegenerationService", () => {
     }),
   );
 
+  it.effect("withholds guarded prompts from stored and requested title jobs", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness();
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const threadId = yield* createThread({
+          command: "command:title:auto:create",
+          thread: "thread:title:auto",
+        });
+        const messageId = MessageId.make("message:title:auto");
+        yield* threads.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:title:auto:message"),
+          threadId,
+          messageId,
+          text: "Withheld",
+          attachments: [],
+          modelSelection,
+          autoGuard: { fingerprint: "0".repeat(64), expiresAt: 1 },
+          dispatchMode: { type: "defer_start" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        for (const kind of [{ type: "initial", messageId }, { type: "regenerate" }] as const) {
+          const requestId = yield* armRegeneration({
+            command: "command:title:auto:" + kind.type,
+            threadId,
+          });
+          yield* service.execute({ threadId, requestId, kind });
+          assert.isEmpty(harness.generateThreadTitle.mock.calls);
+        }
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
   it.effect("retries an initial title after a transient failure", () =>
     Effect.gen(function* () {
       const harness = makeHarness({

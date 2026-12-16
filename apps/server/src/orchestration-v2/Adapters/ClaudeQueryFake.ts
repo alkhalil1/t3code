@@ -491,6 +491,7 @@ type QueryHook<A = void, R = void> = (
 ) => Effect.Effect<R, ClaudeAdapter.ClaudeAgentSdkQueryRunnerError>;
 
 export interface FakeClaudeQueryOptions {
+  readonly confirmsAutoLaunch?: ClaudeAdapter.ClaudeAgentSdkQuerySession["confirmsAutoLaunch"];
   readonly sessionId?: string;
   readonly model?: string;
   readonly manual?: boolean;
@@ -870,6 +871,7 @@ export const makeFakeClaudeQueryRunner = Effect.fn("ClaudeQueryFake.make")(funct
           : (options.closeEndsStream ?? true);
 
       const querySession: ClaudeAdapter.ClaudeAgentSdkQuerySession = {
+        ...(options.confirmsAutoLaunch ? { confirmsAutoLaunch: options.confirmsAutoLaunch } : {}),
         messages,
         offer: Effect.fn("ClaudeQueryFake.offer")(function* (message, onQueued) {
           offers.push(message);

@@ -242,6 +242,8 @@ import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   resolveClaudeCatalogContextWindowTokens,
   type ClaudeModelCatalog,
+  type ClaudeSettingsQuery,
+  claudeSessionConfirmsMax,
   getClaudeCatalogModelCapabilities,
   resolveClaudeModelSlug,
   resolveClaudeReportedModelSlug,
@@ -960,6 +962,11 @@ export interface ClaudeAgentSdkQueryOpenInput {
 }
 
 export interface ClaudeAgentSdkQuerySession {
+  readonly confirmsAutoLaunch?: (
+    catalog: ClaudeModelCatalog,
+    model: string,
+    auth: import("@t3tools/contracts").ServerProvider["auth"],
+  ) => Effect.Effect<boolean>;
   readonly messages: Stream.Stream<SDKMessage, ClaudeAgentSdkQueryRunnerError>;
   readonly offer: (
     message: SDKUserMessage,
@@ -2309,6 +2316,21 @@ export const makeLayerQueryRunner = (
               }),
             ),
           ),
+          confirmsAutoLaunch: (catalog, model, auth) =>
+            Effect.tryPromise({
+              try: async () => {
+                const { getSettings } = queryRuntime as ClaudeSettingsQuery;
+                if (!getSettings) return false;
+                const settings = await getSettings.call(queryRuntime);
+                const models = await queryRuntime.supportedModels();
+                const account = await queryRuntime.accountInfo();
+                return claudeSessionConfirmsMax(catalog, model, auth, account, models, settings);
+              },
+              catch: () => false as const,
+            }).pipe(
+              Effect.timeout("5 seconds"),
+              Effect.orElseSucceed(() => false),
+            ),
           offer: (message, onQueued) =>
             Effect.uninterruptibleMask((restore) =>
               restore(Queue.offer(promptQueue, message)).pipe(
@@ -6342,6 +6364,7 @@ interface ClaudeLiveQueryContext {
   openedPermissionMode: PermissionMode;
   readonly resumed: boolean;
   receivedInit: boolean;
+  destination?: { readonly model: string; readonly cwd: string; readonly sessionId: string };
   // Init listed a server still connecting or needing a sign-in; a result checks which it was.
   checkMcpStartup: boolean;
   // From system/init; feature-detects control requests such as MCP Apps.
@@ -15774,7 +15797,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             modelSelection: turnInput.modelSelection,
             modelCatalog: catalog,
             nativeThreadId,
-            title: turnInput.appThread.title,
+            ...(turnInput.approvedAutoProvider ? {} : { title: turnInput.appThread.title }),
             resume: shouldResume,
             ...(resumeSessionAt === undefined ? {} : { resumeSessionAt }),
             cwd: turnInput.runtimePolicy.cwd,
@@ -15876,7 +15899,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           );
           // A new session's spawn applied this turn's title. A resume keeps the session's stored
           // title, so the last applied one stays authoritative until a turn compares again.
-          if (!shouldResume) {
+          if (!shouldResume && !turnInput.approvedAutoProvider) {
             appliedSessionTitles.set(nativeThreadId, turnInput.appThread.title);
           }
           for (const server of querySession.unavailableMcpServers ?? []) {
@@ -15992,6 +16015,11 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     }
                   }
                   if (message.type === "system" && message.subtype === "init") {
+                    context.destination = {
+                      model: message.model,
+                      cwd: message.cwd,
+                      sessionId: message.session_id,
+                    };
                     for (const server of message.mcp_servers ?? []) {
                       if (server.status === "connected") {
                         yield* mcpSessions.reportStartup(
@@ -16268,11 +16296,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ],
               { concurrency: "unbounded" },
             );
-            yield* applySessionTitle(
-              querySession.query,
-              querySession.nativeThreadId,
-              turnInput.appThread.title,
-            );
+            if (!turnInput.approvedAutoProvider)
+              yield* applySessionTitle(
+                querySession.query,
+                querySession.nativeThreadId,
+                turnInput.appThread.title,
+              );
             const autoCompactWindow = yield* resolveAutoCompactWindow(
               querySession.settingsCwd,
               turnInput.modelSelection,
@@ -16470,6 +16499,50 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                       ),
                     ),
                   );
+            const checkApproval = turnInput.approvedAutoProvider;
+            if (checkApproval) {
+              const approved = yield* checkApproval;
+              const verify = querySession.query.confirmsAutoLaunch;
+              const refused = new ProviderAdapter.ProviderAdapterProtocolError({
+                driver: CLAUDE_PROVIDER,
+                detail:
+                  "Could not verify the approved Claude account, model and Max effort in this workspace. Choose a model manually.",
+              });
+              if (
+                !approved ||
+                approved.driver !== CLAUDE_PROVIDER ||
+                approved.instanceId !== adapterOptions.instanceId ||
+                !verify ||
+                !userMessage ||
+                turnInput.resume ||
+                !turnInput.runtimePolicy.cwd ||
+                querySession.options.cwd !== turnInput.runtimePolicy.cwd ||
+                querySession.options.model !== approved.model ||
+                querySession.options.effort !== "max" ||
+                !(yield* verify(modelCatalog, approved.model, approved.auth))
+              )
+                return yield* refused;
+              // Init can adopt a different session ID. Compare to the original destination too.
+              const matchesDestination = () =>
+                querySession.destination?.model === approved.model &&
+                querySession.destination.cwd === turnInput.runtimePolicy.cwd &&
+                querySession.destination.sessionId === nativeThreadId &&
+                querySession.nativeThreadId === nativeThreadId &&
+                querySession.selection.apiModelId === approved.model &&
+                querySession.selection.effort === "max" &&
+                querySession.selection.promptEffort === undefined &&
+                !querySession.pendingSelection;
+              if (!matchesDestination()) return yield* refused;
+              yield* attachTurn;
+              // Attaching yields to event writers. Re-check after them, before offering the prompt.
+              if (!(yield* checkApproval) || !matchesDestination() || querySession.stopping) {
+                if (querySession.lastTurn === context) querySession.lastTurn = null;
+                yield* Ref.update(activeTurn, (current) => (current === context ? null : current));
+                return yield* refused;
+              }
+              yield* offerUserMessage;
+              return;
+            }
             if (userMessage !== null && !turnInput.resume) {
               yield* attachTurn;
               yield* offerUserMessage;
@@ -17453,6 +17526,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         const runtime: ProviderAdapter.ProviderAdapterSessionRuntime = {
           instanceId: adapterOptions.instanceId,
           driver: CLAUDE_PROVIDER,
+          checksAutoLaunch: true,
           providerSessionId: input.providerSessionId,
           get providerSession() {
             const phase = reportedStartupPhase ?? (nextTurnLaunches() ? "launch" : undefined);
